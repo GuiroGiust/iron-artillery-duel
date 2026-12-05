@@ -1,5 +1,7 @@
 export type ScreenState = 'title' | 'playing' | 'gameover';
 
+export type GameMode = '1p' | '2p';
+
 export type AiDifficulty = 'recruit' | 'veteran' | 'ace';
 
 export type ShellType = 'he' | 'scatter' | 'ap' | 'acid';
@@ -8,6 +10,7 @@ export type MapVariantId = 'scrap_canyon' | 'twin_gantries' | 'armored_citadel' 
 
 export type TurnPhase =
   | 'title'
+  | 'turn_handoff'
   | 'player_aim'
   | 'player_projectile'
   | 'ai_turn'
@@ -40,6 +43,7 @@ export interface BarrelObstacle {
   width: number;
   height: number;
   sprite: Phaser.GameObjects.Image;
+  shadow?: Phaser.GameObjects.Image;
 }
 
 export interface SupportBlock {
@@ -54,6 +58,7 @@ export interface SupportBlock {
   hp: number;
   maxHp: number;
   sprite: Phaser.GameObjects.Image;
+  shadow?: Phaser.GameObjects.Image;
   hpBg: Phaser.GameObjects.Rectangle;
   hpBar: Phaser.GameObjects.Rectangle;
 }
@@ -72,6 +77,7 @@ export interface ContainerBlock {
   maxHp: number;
   variant: 'rust' | 'slate';
   sprite: Phaser.GameObjects.Image;
+  shadow?: Phaser.GameObjects.Image;
   hpBg: Phaser.GameObjects.Rectangle;
   hpBar: Phaser.GameObjects.Rectangle;
 }
@@ -89,6 +95,7 @@ export interface ArmoredBlockEntity {
   maxHp: number;
   style: 'bunker' | 'shield' | 'cap';
   sprite: Phaser.GameObjects.Image;
+  shadow?: Phaser.GameObjects.Image;
   hpBg: Phaser.GameObjects.Rectangle;
   hpBar: Phaser.GameObjects.Rectangle;
 }
@@ -107,6 +114,7 @@ export interface BarrierSegment {
   hp: number;
   maxHp: number;
   sprite: Phaser.GameObjects.Image;
+  shadow?: Phaser.GameObjects.Image;
   hpBg: Phaser.GameObjects.Rectangle;
   hpBar: Phaser.GameObjects.Rectangle;
 }
@@ -136,10 +144,14 @@ export interface ProjectileState {
 }
 
 export interface MatchStats {
+  mode: GameMode;
   turns: number;
   playerShots: number;
   playerDirectHits: number;
   playerDamageDealt: number;
+  p2Shots: number;
+  p2DirectHits: number;
+  p2DamageDealt: number;
   winner: 'player' | 'enemy' | null;
   difficulty: AiDifficulty;
 }
@@ -152,6 +164,9 @@ export interface WindState {
 
 export interface GameDebugState {
   screen: ScreenState;
+  gameMode: GameMode;
+  activePlayer: 'player' | 'enemy';
+  handoffPending: boolean;
   phase: TurnPhase;
   paused: boolean;
   bgmMuted: boolean;
@@ -249,6 +264,7 @@ export interface GameHandle {
   resume(): void;
   setTestParams?(
     params: Partial<{
+      gameMode: GameMode;
       playerHp: number;
       enemyHp: number;
       difficulty: AiDifficulty;

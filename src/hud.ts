@@ -1,11 +1,13 @@
 import Phaser from 'phaser';
-import { AiDifficulty, MatchStats, ScreenState, ShellType, TankState, TurnPhase, WindState } from './types';
+import { AiDifficulty, GameMode, MatchStats, ScreenState, ShellType, TankState, TurnPhase, WindState } from './types';
 import { WEAPON_ORDER, WEAPONS } from './weapons';
 
 export interface HudCallbacks {
   onStartGame: () => void;
   onPlayAgain: () => void;
+  onSelectMode: (mode: GameMode) => void;
   onSelectDifficulty: (difficulty: AiDifficulty) => void;
+  onConfirmHandoff: () => void;
   onSelectWeapon: (weapon: ShellType) => void;
   onToggleMute: () => boolean;
   onToggleBgmMute: () => boolean;
@@ -45,6 +47,7 @@ export class GameHud {
 
   private playerPlate!: Phaser.GameObjects.Container;
   private playerPlateBg!: Phaser.GameObjects.Graphics;
+  private playerTitleText!: Phaser.GameObjects.Text;
   private playerHpFill!: Phaser.GameObjects.Rectangle;
   private playerHpText!: Phaser.GameObjects.Text;
 
@@ -106,6 +109,17 @@ export class GameHud {
   private flightPromptBg!: Phaser.GameObjects.Graphics;
   private flightPromptText!: Phaser.GameObjects.Text;
 
+  private handoffBackdrop!: Phaser.GameObjects.Rectangle;
+  private handoffOverlay!: Phaser.GameObjects.Container;
+  private handoffCard!: Phaser.GameObjects.Graphics;
+  private handoffTurnSub!: Phaser.GameObjects.Text;
+  private handoffHeading!: Phaser.GameObjects.Text;
+  private handoffDesc!: Phaser.GameObjects.Text;
+  private handoffReadyBtn!: Phaser.GameObjects.Container;
+  private handoffReadyBg!: Phaser.GameObjects.Graphics;
+  private handoffReadyText!: Phaser.GameObjects.Text;
+  private handoffHint!: Phaser.GameObjects.Text;
+
   private pauseBackdrop!: Phaser.GameObjects.Rectangle;
   private pauseOverlay!: Phaser.GameObjects.Container;
   private pauseCard!: Phaser.GameObjects.Graphics;
@@ -121,6 +135,16 @@ export class GameHud {
   private titleCard!: Phaser.GameObjects.Graphics;
   private titleHeading!: Phaser.GameObjects.Text;
   private titleSub!: Phaser.GameObjects.Text;
+  private modeButtons!: Record<
+    GameMode,
+    {
+      container: Phaser.GameObjects.Container;
+      bg: Phaser.GameObjects.Graphics;
+      label: Phaser.GameObjects.Text;
+      sub: Phaser.GameObjects.Text;
+    }
+  >;
+  private diffHeader!: Phaser.GameObjects.Text;
   private diffButtons!: Record<
     AiDifficulty,
     {
@@ -131,6 +155,7 @@ export class GameHud {
     }
   >;
   private diffDescText!: Phaser.GameObjects.Text;
+  private p2ModeGroup!: Phaser.GameObjects.Container;
   private titlePillsText!: Phaser.GameObjects.Text;
   private startBtn!: Phaser.GameObjects.Container;
   private startBtnBg!: Phaser.GameObjects.Graphics;
@@ -146,6 +171,7 @@ export class GameHud {
   private playAgainBg!: Phaser.GameObjects.Graphics;
   private playAgainText!: Phaser.GameObjects.Text;
 
+  private selectedMode: GameMode = '1p';
   private selectedDifficulty: AiDifficulty = 'veteran';
   private selectedWeapon: ShellType = 'he';
   private lastShotPower: number | null = null;
@@ -156,12 +182,20 @@ export class GameHud {
   private lastPausedState: boolean | null = null;
   private lastBgmMutedState: boolean | null = null;
   private lastMasterMutedState: boolean | null = null;
+  private lastHandoffOwner: 'player' | 'enemy' | null = null;
+  private lastPlateMode: GameMode | null = null;
   private lastRenderedWindKey = '';
 
-  constructor(scene: Phaser.Scene, cb: HudCallbacks, initialDifficulty: AiDifficulty = 'veteran') {
+  constructor(
+    scene: Phaser.Scene,
+    cb: HudCallbacks,
+    initialDifficulty: AiDifficulty = 'veteran',
+    initialMode: GameMode = '1p',
+  ) {
     this.scene = scene;
     this.cb = cb;
     this.selectedDifficulty = initialDifficulty;
+    this.selectedMode = initialMode;
     this.createElements();
     this.layout(scene.scale.width, scene.scale.height);
   }
@@ -174,6 +208,8 @@ export class GameHud {
       this.windBadge,
       this.controlBar,
       this.flightPrompt,
+      this.handoffBackdrop,
+      this.handoffOverlay,
       this.pauseBackdrop,
       this.pauseOverlay,
       this.bgmMuteBtn,
@@ -192,7 +228,7 @@ export class GameHud {
     // Player Plate
     this.playerPlate = this.scene.add.container(0, 0).setDepth(100);
     this.playerPlateBg = this.scene.add.graphics();
-    const pTitle = this.scene.add
+    this.playerTitleText = this.scene.add
       .text(12, 8, 'YOU  •  IRON VANGUARD', {
         fontFamily,
         fontSize: '13px',
@@ -212,7 +248,7 @@ export class GameHud {
       .setOrigin(1, 0);
     this.playerPlate.add([
       this.playerPlateBg,
-      pTitle,
+      this.playerTitleText,
       pHpTrough,
       this.playerHpFill,
       this.playerHpText,
@@ -542,6 +578,91 @@ export class GameHud {
       .setOrigin(0.5, 0.5);
     this.flightPrompt.add([this.flightPromptBg, this.flightPromptText]);
 
+    // === 2P TURN-READY HANDOFF OVERLAY ===
+    this.handoffBackdrop = this.scene.add
+      .rectangle(0, 0, 1280, 720, 0x0f0b09, 0.56)
+      .setOrigin(0, 0)
+      .setDepth(95)
+      .setVisible(false)
+      .setInteractive()
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+      });
+
+    this.handoffOverlay = this.scene.add.container(0, 0).setDepth(191).setVisible(false);
+    this.handoffCard = this.scene.add.graphics();
+
+    this.handoffTurnSub = this.scene.add
+      .text(0, -84, 'PASS & PLAY  •  TURN 1', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#c8bba8',
+        letterSpacing: 1.5,
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.handoffHeading = this.scene.add
+      .text(0, -40, "PLAYER 1'S TURN", {
+        fontFamily,
+        fontSize: '34px',
+        fontStyle: 'bold',
+        color: '#8fc2f5',
+      })
+      .setOrigin(0.5, 0.5)
+      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
+
+    this.handoffDesc = this.scene.add
+      .text(0, 2, 'Pass controls to Player 1 (Blue Tank)  •  Timer paused', {
+        fontFamily,
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#dfd2c2',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.handoffReadyBtn = this.scene.add.container(0, 56);
+    this.handoffReadyBg = this.scene.add.graphics();
+    this.drawPrimaryBtn(this.handoffReadyBg, 252, 48, false);
+    this.handoffReadyText = this.scene.add
+      .text(0, 0, 'READY / START TURN', {
+        fontFamily,
+        fontSize: '17px',
+        fontStyle: 'bold',
+        color: '#1b120c',
+      })
+      .setOrigin(0.5, 0.5);
+    this.handoffReadyBtn.add([this.handoffReadyBg, this.handoffReadyText]);
+    this.handoffReadyBtn
+      .setSize(252, 48)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerover', () => this.drawPrimaryBtn(this.handoffReadyBg, 252, 48, true))
+      .on('pointerout', () => this.drawPrimaryBtn(this.handoffReadyBg, 252, 48, false))
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onConfirmHandoff();
+      });
+
+    this.handoffHint = this.scene.add
+      .text(0, 98, 'PRESS SPACE OR ENTER TO BEGIN TURN', {
+        fontFamily,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#a89a8d',
+        letterSpacing: 1.2,
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.handoffOverlay.add([
+      this.handoffCard,
+      this.handoffTurnSub,
+      this.handoffHeading,
+      this.handoffDesc,
+      this.handoffReadyBtn,
+      this.handoffHint,
+    ]);
+    this.drawHandoffCard('player');
+
     // === PAUSE OVERLAY ===
     this.pauseBackdrop = this.scene.add
       .rectangle(0, 0, 1280, 720, 0x0f0b09, 0.62)
@@ -663,13 +784,13 @@ export class GameHud {
     this.titleCard = this.scene.add.graphics();
     this.titleCard.fillStyle(0x1f1713, 0.92);
     this.titleCard.lineStyle(3, 0xb87638, 1);
-    this.titleCard.fillRoundedRect(-296, -166, 592, 332, 12);
-    this.titleCard.strokeRoundedRect(-296, -166, 592, 332, 12);
+    this.titleCard.fillRoundedRect(-300, -198, 600, 396, 12);
+    this.titleCard.strokeRoundedRect(-300, -198, 600, 396, 12);
 
     this.titleHeading = this.scene.add
-      .text(0, -118, 'IRON ARTILLERY DUEL', {
+      .text(0, -154, 'IRON ARTILLERY DUEL', {
         fontFamily,
-        fontSize: '40px',
+        fontSize: '38px',
         fontStyle: 'bold',
         color: '#f2d084',
       })
@@ -677,17 +798,53 @@ export class GameHud {
       .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
 
     this.titleSub = this.scene.add
-      .text(0, -78, 'TURN-BASED SCRAP YARD TANK COMBAT', {
+      .text(0, -116, 'TURN-BASED SCRAP YARD TANK COMBAT', {
         fontFamily,
-        fontSize: '14px',
+        fontSize: '13px',
         fontStyle: 'bold',
         color: '#c8bba8',
-        letterSpacing: 2,
+        letterSpacing: 1.8,
       })
       .setOrigin(0.5, 0.5);
 
-    const diffHeader = this.scene.add
-      .text(0, -44, 'SELECT AI OPPONENT DIFFICULTY', {
+    this.modeButtons = {} as GameHud['modeButtons'];
+    const modes: { id: GameMode; label: string; sub: string; x: number }[] = [
+      { id: '1p', label: '1P VS AI', sub: 'SOLO CAMPAIGN', x: -132 },
+      { id: '2p', label: '2P LOCAL', sub: 'PASS & PLAY', x: 132 },
+    ];
+    for (const m of modes) {
+      const container = this.scene.add.container(m.x, -72);
+      const bg = this.scene.add.graphics();
+      const label = this.scene.add
+        .text(0, -7, m.label, {
+          fontFamily,
+          fontSize: '16px',
+          fontStyle: 'bold',
+          color: '#f2e6d4',
+        })
+        .setOrigin(0.5, 0.5);
+      const sub = this.scene.add
+        .text(0, 11, m.sub, {
+          fontFamily,
+          fontSize: '11px',
+          fontStyle: 'bold',
+          color: '#b8a99a',
+        })
+        .setOrigin(0.5, 0.5);
+      container.add([bg, label, sub]);
+      container
+        .setSize(248, 44)
+        .setInteractive({ useHandCursor: true })
+        .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+          event?.stopPropagation?.();
+          this.setMode(m.id);
+          this.cb.onSelectMode(m.id);
+        });
+      this.modeButtons[m.id] = { container, bg, label, sub };
+    }
+
+    this.diffHeader = this.scene.add
+      .text(0, -28, 'SELECT AI OPPONENT DIFFICULTY', {
         fontFamily,
         fontSize: '12px',
         fontStyle: 'bold',
@@ -702,7 +859,7 @@ export class GameHud {
       const diff = diffs[i];
       const info = DIFFICULTY_INFO[diff];
       const bx = (i - 1) * 172;
-      const by = -6;
+      const by = 10;
       const container = this.scene.add.container(bx, by);
       const bg = this.scene.add.graphics();
       const label = this.scene.add
@@ -734,7 +891,7 @@ export class GameHud {
     }
 
     this.diffDescText = this.scene.add
-      .text(0, 34, DIFFICULTY_INFO[this.selectedDifficulty].desc, {
+      .text(0, 52, DIFFICULTY_INFO[this.selectedDifficulty].desc, {
         fontFamily,
         fontSize: '12px',
         fontStyle: 'bold',
@@ -742,8 +899,93 @@ export class GameHud {
       })
       .setOrigin(0.5, 0.5);
 
+    // 2P Local Matchup Info Group (shown when 2P Local mode is active)
+    this.p2ModeGroup = this.scene.add.container(0, 0).setVisible(false);
+    const p2Header = this.scene.add
+      .text(0, -28, 'LOCAL PASS-AND-PLAY MATCHUP', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#a89a8d',
+        letterSpacing: 1.5,
+      })
+      .setOrigin(0.5, 0.5);
+    const p2CardsGfx = this.scene.add.graphics();
+    p2CardsGfx.fillStyle(0x162230, 0.94);
+    p2CardsGfx.lineStyle(2, 0x5b9fe3, 1);
+    p2CardsGfx.fillRoundedRect(-229, -14, 206, 48, 8);
+    p2CardsGfx.strokeRoundedRect(-229, -14, 206, 48, 8);
+
+    p2CardsGfx.fillStyle(0x2d1815, 0.94);
+    p2CardsGfx.lineStyle(2, 0xe46b56, 1);
+    p2CardsGfx.fillRoundedRect(23, -14, 206, 48, 8);
+    p2CardsGfx.strokeRoundedRect(23, -14, 206, 48, 8);
+
+    const p2Badge1Title = this.scene.add
+      .text(-126, 2, 'PLAYER 1', {
+        fontFamily,
+        fontSize: '16px',
+        fontStyle: 'bold',
+        color: '#8fc2f5',
+      })
+      .setOrigin(0.5, 0.5);
+    const p2Badge1Sub = this.scene.add
+      .text(-126, 20, 'NAVY TANK  •  LEFT', {
+        fontFamily,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#b8d4f0',
+      })
+      .setOrigin(0.5, 0.5);
+
+    const p2Vs = this.scene.add
+      .text(0, 10, 'VS', {
+        fontFamily,
+        fontSize: '18px',
+        fontStyle: 'bold',
+        color: '#f2d084',
+      })
+      .setOrigin(0.5, 0.5);
+
+    const p2Badge2Title = this.scene.add
+      .text(126, 2, 'PLAYER 2', {
+        fontFamily,
+        fontSize: '16px',
+        fontStyle: 'bold',
+        color: '#ff9685',
+      })
+      .setOrigin(0.5, 0.5);
+    const p2Badge2Sub = this.scene.add
+      .text(126, 20, 'RED TANK  •  RIGHT', {
+        fontFamily,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#f0beb6',
+      })
+      .setOrigin(0.5, 0.5);
+
+    const p2Desc = this.scene.add
+      .text(0, 52, 'Share this device & alternate turns  •  Timer pauses during handoff', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#dfd2c2',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.p2ModeGroup.add([
+      p2Header,
+      p2CardsGfx,
+      p2Badge1Title,
+      p2Badge1Sub,
+      p2Vs,
+      p2Badge2Title,
+      p2Badge2Sub,
+      p2Desc,
+    ]);
+
     this.titlePillsText = this.scene.add
-      .text(0, 64, 'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE', {
+      .text(0, 88, 'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE', {
         fontFamily,
         fontSize: '13px',
         fontStyle: 'bold',
@@ -751,9 +993,9 @@ export class GameHud {
       })
       .setOrigin(0.5, 0.5);
 
-    this.startBtn = this.scene.add.container(0, 118);
+    this.startBtn = this.scene.add.container(0, 144);
     this.startBtnBg = this.scene.add.graphics();
-    this.drawPrimaryBtn(this.startBtnBg, 224, 50, false);
+    this.drawPrimaryBtn(this.startBtnBg, 236, 50, false);
     this.startBtnText = this.scene.add
       .text(0, 0, 'START BATTLE', {
         fontFamily,
@@ -764,10 +1006,10 @@ export class GameHud {
       .setOrigin(0.5, 0.5);
     this.startBtn.add([this.startBtnBg, this.startBtnText]);
     this.startBtn
-      .setSize(224, 50)
+      .setSize(236, 50)
       .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => this.drawPrimaryBtn(this.startBtnBg, 224, 50, true))
-      .on('pointerout', () => this.drawPrimaryBtn(this.startBtnBg, 224, 50, false))
+      .on('pointerover', () => this.drawPrimaryBtn(this.startBtnBg, 236, 50, true))
+      .on('pointerout', () => this.drawPrimaryBtn(this.startBtnBg, 236, 50, false))
       .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
         event?.stopPropagation?.();
         this.cb.onStartGame();
@@ -777,14 +1019,18 @@ export class GameHud {
       this.titleCard,
       this.titleHeading,
       this.titleSub,
-      diffHeader,
+      this.modeButtons['1p'].container,
+      this.modeButtons['2p'].container,
+      this.diffHeader,
       this.diffButtons.recruit.container,
       this.diffButtons.veteran.container,
       this.diffButtons.ace.container,
       this.diffDescText,
+      this.p2ModeGroup,
       this.titlePillsText,
       this.startBtn,
     ]);
+    this.refreshModeButtons();
     this.refreshDifficultyButtons();
 
     // === GAME OVER OVERLAY ===
@@ -871,6 +1117,9 @@ export class GameHud {
     this.anglePlusBtn.setScrollFactor(0, 0, true);
     this.fireBtn.setScrollFactor(0, 0, true);
     this.flightPrompt.setScrollFactor(0, 0, true);
+    this.handoffBackdrop.setScrollFactor(0, 0);
+    this.handoffOverlay.setScrollFactor(0, 0, true);
+    this.handoffReadyBtn.setScrollFactor(0, 0, true);
     this.pauseBackdrop.setScrollFactor(0, 0);
     this.pauseOverlay.setScrollFactor(0, 0, true);
     this.pauseResumeBtn.setScrollFactor(0, 0, true);
@@ -878,6 +1127,8 @@ export class GameHud {
     this.pauseMenuBtn.setScrollFactor(0, 0, true);
     this.titleBackdrop.setScrollFactor(0, 0);
     this.titleOverlay.setScrollFactor(0, 0, true);
+    this.modeButtons['1p'].container.setScrollFactor(0, 0, true);
+    this.modeButtons['2p'].container.setScrollFactor(0, 0, true);
     for (const d of diffs) {
       this.diffButtons[d].container.setScrollFactor(0, 0, true);
     }
@@ -887,9 +1138,16 @@ export class GameHud {
     this.playAgainBtn.setScrollFactor(0, 0, true);
   }
 
+  public setMode(mode: GameMode): void {
+    this.selectedMode = mode;
+    this.refreshModeButtons();
+    this.syncPlateTitles();
+  }
+
   public setDifficulty(difficulty: AiDifficulty): void {
     this.selectedDifficulty = difficulty;
     this.refreshDifficultyButtons();
+    this.syncPlateTitles();
   }
 
   public setMapName(mapName: string): void {
@@ -928,6 +1186,33 @@ export class GameHud {
     }
   }
 
+  private refreshModeButtons(): void {
+    if (!this.modeButtons) return;
+    const is2p = this.selectedMode === '2p';
+    const modeDefs: { id: GameMode; accent: number }[] = [
+      { id: '1p', accent: 0xe09f3e },
+      { id: '2p', accent: 0x5b9fe3 },
+    ];
+    for (const m of modeDefs) {
+      const btn = this.modeButtons[m.id];
+      const active = m.id === this.selectedMode;
+      btn.bg.clear();
+      btn.bg.fillStyle(active ? m.accent : 0x2a211b, active ? 0.95 : 0.9);
+      btn.bg.lineStyle(2, active ? 0xffe4a0 : 0x6f5b4a, 1);
+      btn.bg.fillRoundedRect(-124, -22, 248, 44, 8);
+      btn.bg.strokeRoundedRect(-124, -22, 248, 44, 8);
+      btn.label.setColor(active ? '#18110b' : '#f2e6d4');
+      btn.sub.setColor(active ? '#2c1d12' : '#9c8c7e');
+    }
+
+    this.diffHeader.setVisible(!is2p);
+    this.diffDescText.setVisible(!is2p);
+    for (const d of ['recruit', 'veteran', 'ace'] as AiDifficulty[]) {
+      this.diffButtons[d].container.setVisible(!is2p);
+    }
+    this.p2ModeGroup.setVisible(is2p);
+  }
+
   private refreshDifficultyButtons(): void {
     if (!this.diffButtons) return;
     const diffs: AiDifficulty[] = ['recruit', 'veteran', 'ace'];
@@ -944,7 +1229,29 @@ export class GameHud {
       btn.sub.setColor(active ? '#2c1d12' : '#9c8c7e');
     }
     this.diffDescText.setText(DIFFICULTY_INFO[this.selectedDifficulty].desc);
-    this.enemyTitleText.setText(`AI  •  ${DIFFICULTY_INFO[this.selectedDifficulty].label}`);
+  }
+
+  private syncPlateTitles(): void {
+    if (!this.playerTitleText || !this.enemyTitleText) return;
+    if (this.selectedMode === '2p') {
+      this.playerTitleText.setText('PLAYER 1');
+      this.enemyTitleText.setText('PLAYER 2');
+    } else {
+      this.playerTitleText.setText('YOU  •  IRON VANGUARD');
+      this.enemyTitleText.setText(`AI  •  ${DIFFICULTY_INFO[this.selectedDifficulty].label}`);
+    }
+  }
+
+  private drawHandoffCard(owner: 'player' | 'enemy'): void {
+    if (!this.handoffCard) return;
+    const borderColor = owner === 'player' ? 0x5b9fe3 : 0xe46b56;
+    this.handoffCard.clear();
+    this.handoffCard.fillStyle(0x1f1713, 0.96);
+    this.handoffCard.lineStyle(3, borderColor, 1);
+    this.handoffCard.fillRoundedRect(-236, -120, 472, 240, 12);
+    this.handoffCard.strokeRoundedRect(-236, -120, 472, 240, 12);
+    this.handoffCard.lineStyle(1.5, 0x6f5b4a, 0.65);
+    this.handoffCard.strokeRoundedRect(-228, -112, 456, 224, 9);
   }
 
   private makeSmallBtn(x: number, y: number, label: string, onClick: () => void): Phaser.GameObjects.Container {
@@ -1193,11 +1500,13 @@ export class GameHud {
     this.flightPrompt.setScale(barScale);
     this.flightPrompt.setPosition(viewW * 0.5, viewH - Math.round(34 * barScale) - 10);
 
+    this.handoffBackdrop.setSize(viewW, viewH);
     this.pauseBackdrop.setSize(viewW, viewH);
     this.titleBackdrop.setSize(viewW, viewH);
     this.goBackdrop.setSize(viewW, viewH);
 
-    const modalScale = Phaser.Math.Clamp(Math.min(viewW / 680, viewH / 420), 0.58, 1);
+    const modalScale = Phaser.Math.Clamp(Math.min(viewW / 680, viewH / 460), 0.58, 1);
+    this.handoffOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
     this.pauseOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
     this.titleOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
     this.gameOverOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
@@ -1210,6 +1519,8 @@ export class GameHud {
   public updateState(
     screen: ScreenState,
     phase: TurnPhase,
+    gameMode: GameMode,
+    activePlayer: 'player' | 'enemy',
     turnNumber: number,
     turnTimeLeft: number,
     turnTimeMax: number,
@@ -1226,19 +1537,29 @@ export class GameHud {
     paused: boolean,
     bgmMuted: boolean,
   ): void {
+    if (this.selectedMode !== gameMode) {
+      this.setMode(gameMode);
+    }
     if (this.selectedDifficulty !== difficulty) {
       this.setDifficulty(difficulty);
+    }
+    if (this.lastPlateMode !== gameMode) {
+      this.lastPlateMode = gameMode;
+      this.syncPlateTitles();
     }
 
     const showTitle = screen === 'title';
     const showGo = screen === 'gameover';
     const showPlay = screen !== 'title';
     const showPaused = screen === 'playing' && paused;
+    const showHandoff = screen === 'playing' && phase === 'turn_handoff' && !paused;
 
     this.titleBackdrop.setVisible(showTitle);
     this.titleOverlay.setVisible(showTitle);
     this.goBackdrop.setVisible(showGo);
     this.gameOverOverlay.setVisible(showGo);
+    this.handoffBackdrop.setVisible(showHandoff);
+    this.handoffOverlay.setVisible(showHandoff);
     this.pauseBackdrop.setVisible(showPaused);
     this.pauseOverlay.setVisible(showPaused);
     this.playerPlate.setVisible(showPlay);
@@ -1254,18 +1575,57 @@ export class GameHud {
     this.syncBgmButton(bgmMuted);
     this.syncPauseButton(paused);
 
+    if (showHandoff) {
+      if (this.lastHandoffOwner !== activePlayer) {
+        this.lastHandoffOwner = activePlayer;
+        this.drawHandoffCard(activePlayer);
+      }
+      const isP1 = activePlayer === 'player';
+      this.handoffTurnSub.setText(`PASS & PLAY  •  TURN ${turnNumber}`);
+      this.handoffHeading
+        .setText(isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN")
+        .setColor(isP1 ? '#8fc2f5' : '#ff9685');
+      this.handoffDesc.setText(
+        isP1
+          ? 'Pass controls to Player 1 (Blue Tank)  •  Timer paused'
+          : 'Pass controls to Player 2 (Red Tank)  •  Timer paused',
+      );
+    }
+
+    if (showPlay) {
+      const pHpRatio = Phaser.Math.Clamp(player.hp / player.maxHp, 0, 1);
+      this.playerHpFill.setFillStyle(pHpRatio > 0.35 ? 0x3a82c9 : 0xd94836);
+      this.playerHpFill.setScale(pHpRatio, 1);
+      this.playerHpText.setText(`${Math.ceil(player.hp)} / ${player.maxHp}`);
+
+      const eHpRatio = Phaser.Math.Clamp(enemy.hp / enemy.maxHp, 0, 1);
+      this.enemyHpFill.setScale(eHpRatio, 1);
+      this.enemyHpText.setText(`${Math.ceil(enemy.hp)} / ${enemy.maxHp}`);
+    }
+
     if (showGo) {
-      const won = stats.winner === 'player';
-      const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
-      this.goTitle.setText(won ? 'VICTORY' : 'DEFEAT');
-      this.goTitle.setColor(won ? '#f2d084' : '#e46958');
-      this.goSubtitle.setText(
-        won ? `AI (${diffLabel}) SHATTERED INTO SCRAP` : `DEFEATED BY ${diffLabel} AI`,
-      );
-      this.goStatsText.setText(
-        `Difficulty: ${diffLabel}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
-          `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`,
-      );
+      if (stats.mode === '2p') {
+        const p1Won = stats.winner === 'player';
+        this.goTitle.setFontSize(38).setText(p1Won ? 'PLAYER 1 VICTORY' : 'PLAYER 2 VICTORY').setColor('#f2d084');
+        this.goSubtitle
+          .setText(p1Won ? 'PLAYER 2 TANK SHATTERED INTO SCRAP' : 'PLAYER 1 TANK SHATTERED INTO SCRAP')
+          .setColor(p1Won ? '#8fc2f5' : '#ff9685');
+        this.goStatsText.setText(
+          `Mode: 2P Local   •   Turns: ${stats.turns}\n` +
+            `P1: ${stats.playerShots} Shots, ${Math.round(stats.playerDamageDealt)} Dmg   •   P2: ${stats.p2Shots} Shots, ${Math.round(stats.p2DamageDealt)} Dmg`,
+        );
+      } else {
+        const won = stats.winner === 'player';
+        const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
+        this.goTitle.setFontSize(44).setText(won ? 'VICTORY' : 'DEFEAT').setColor(won ? '#f2d084' : '#e46958');
+        this.goSubtitle
+          .setText(won ? `AI (${diffLabel}) SHATTERED INTO SCRAP` : `DEFEATED BY ${diffLabel} AI`)
+          .setColor('#d4c8b8');
+        this.goStatsText.setText(
+          `Difficulty: ${diffLabel}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
+            `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`,
+        );
+      }
       return;
     }
 
@@ -1273,7 +1633,9 @@ export class GameHud {
 
     this.drawWindIndicator(wind);
 
-    const playerActive = phase === 'player_aim' || phase === 'player_projectile';
+    const playerActive =
+      (phase === 'player_aim' || phase === 'player_projectile' || phase === 'turn_handoff') &&
+      activePlayer === 'player';
     if (this.lastPlayerActive !== playerActive) {
       this.lastPlayerActive = playerActive;
       this.drawPlateBg(this.playerPlateBg, 216, 54, playerActive ? 0x5b9fe3 : 0x5c4f42);
@@ -1284,7 +1646,11 @@ export class GameHud {
     this.playerHpFill.setScale(pHpRatio, 1);
     this.playerHpText.setText(`${Math.ceil(player.hp)} / ${player.maxHp}`);
 
-    const enemyActive = phase === 'ai_turn' || phase === 'ai_projectile';
+    const enemyActive =
+      phase === 'ai_turn' ||
+      phase === 'ai_projectile' ||
+      ((phase === 'player_aim' || phase === 'player_projectile' || phase === 'turn_handoff') &&
+        activePlayer === 'enemy');
     if (this.lastEnemyActive !== enemyActive) {
       this.lastEnemyActive = enemyActive;
       this.drawPlateBg(this.enemyPlateBg, 216, 54, enemyActive ? 0xe46b56 : 0x5c4f42);
@@ -1295,9 +1661,17 @@ export class GameHud {
     this.enemyHpText.setText(`${Math.ceil(enemy.hp)} / ${enemy.maxHp}`);
 
     let bannerColor = 0x7c6855;
-    if (phase === 'player_aim') {
-      bannerColor = turnTimeLeft <= 5 ? 0xe35442 : 0x5b9fe3;
-      this.turnLabel.setText('YOUR TURN').setColor('#a6d4ff');
+    if (phase === 'player_aim' || phase === 'turn_handoff') {
+      if (gameMode === '2p') {
+        const isP1 = activePlayer === 'player';
+        bannerColor = phase === 'player_aim' && turnTimeLeft <= 5 ? 0xe35442 : isP1 ? 0x5b9fe3 : 0xe46b56;
+        this.turnLabel
+          .setText(isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN")
+          .setColor(isP1 ? '#a6d4ff' : '#ff9d8f');
+      } else {
+        bannerColor = turnTimeLeft <= 5 ? 0xe35442 : 0x5b9fe3;
+        this.turnLabel.setText('YOUR TURN').setColor('#a6d4ff');
+      }
     } else if (phase === 'player_projectile' || phase === 'ai_projectile') {
       bannerColor = 0xe5a245;
       this.turnLabel.setText('SHELL IN FLIGHT').setColor('#ffd480');
@@ -1316,18 +1690,26 @@ export class GameHud {
       phase === 'ai_turn' || phase === 'ai_projectile' ? WEAPONS[aiWeapon].shortTag : WEAPONS[selectedWeapon].shortTag;
     this.turnSubLabel.setText(`TURN ${turnNumber} • ${activeShell}`);
 
-    if (phase === 'player_aim') {
+    if (phase === 'turn_handoff') {
+      this.turnTimerText.setText(`READY ${Math.ceil(turnTimeLeft)}s`).setColor('#f6d478');
+      this.turnTimerTrough.setVisible(true);
+      this.turnTimerFill
+        .setVisible(true)
+        .setFillStyle(activePlayer === 'player' ? 0x5b9fe3 : 0xe46b56)
+        .setScale(1, 1);
+    } else if (phase === 'player_aim') {
       const timeRatio = Phaser.Math.Clamp(turnTimeLeft / Math.max(1, turnTimeMax), 0, 1);
       const timeStr = turnTimeLeft < 10 ? `${turnTimeLeft.toFixed(1)}s` : `${Math.ceil(turnTimeLeft)}s`;
       const urgent = turnTimeLeft <= 5;
       const warn = turnTimeLeft <= 10;
+      const normalBarColor = gameMode === '2p' && activePlayer === 'enemy' ? 0xe46b56 : 0x5b9fe3;
       this.turnTimerText
         .setText(`TIME ${timeStr}`)
         .setColor(urgent ? '#ff644e' : warn ? '#ffae42' : '#f6d478');
       this.turnTimerTrough.setVisible(true);
       this.turnTimerFill
         .setVisible(true)
-        .setFillStyle(urgent ? 0xe35442 : warn ? 0xe59c38 : 0x5b9fe3)
+        .setFillStyle(urgent ? 0xe35442 : warn ? 0xe59c38 : normalBarColor)
         .setScale(timeRatio, 1);
     } else {
       this.turnTimerText.setText('--').setColor('#8d7f72');
@@ -1340,7 +1722,8 @@ export class GameHud {
         this.setWeapon(selectedWeapon, isCharging);
       }
 
-      this.angleValueText.setText(`${Math.round(player.barrelAngleDeg)}°`);
+      const activeTank = activePlayer === 'player' ? player : enemy;
+      this.angleValueText.setText(`${Math.round(activeTank.barrelAngleDeg)}°`);
       const pwr = isCharging ? chargePower01 : 0;
       const pct = Math.round(pwr * 100);
       this.powerPctText.setText(isCharging ? `${pct}%` : 'READY');

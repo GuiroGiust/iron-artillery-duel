@@ -1203,25 +1203,25 @@ export class DestructibleTerrain {
     ctx.strokeStyle = 'rgba(148, 82, 38, 0.58)';
     ctx.stroke();
 
-    // Crisp sunlit top-edge surface highlight defining collision edge
+    // Crisp 2-pixel warm sunlit rim highlight along top terrain edge
     ctx.beginPath();
-    ctx.moveTo(0, this.initialHeights[0] + 2.5);
+    ctx.moveTo(0, this.initialHeights[0] + 1.9);
     for (let x = 0; x < WORLD_W; x += 2) {
-      ctx.lineTo(x, this.initialHeights[x] + 2.5);
+      ctx.lineTo(x, this.initialHeights[x] + 1.9);
     }
-    ctx.lineWidth = 3.2;
-    ctx.strokeStyle = '#e2a45c';
+    ctx.lineWidth = 2.0;
+    ctx.strokeStyle = '#ebb672';
     ctx.stroke();
     ctx.restore();
 
-    // Base ground crisp dark outline
+    // Base ground subtle dark 2D vector outline
     ctx.beginPath();
     ctx.moveTo(0, this.initialHeights[0]);
     for (let x = 0; x < WORLD_W; x += 2) {
       ctx.lineTo(x, this.initialHeights[x]);
     }
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = '#1b120d';
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = '#201915';
     ctx.stroke();
 
     // 2. Render tunnel roofs / overpass bridges
@@ -1261,13 +1261,13 @@ export class DestructibleTerrain {
     ctx.restore();
 
     // Crisp brushed-steel top-edge highlight on metal floor
-    ctx.fillStyle = '#d3dde6';
-    ctx.fillRect(0, BEDROCK_Y + 2, WORLD_W, 2.5);
-    ctx.fillStyle = '#7e8b98';
-    ctx.fillRect(0, BEDROCK_Y + 4.5, WORLD_W, 1.5);
+    ctx.fillStyle = '#b4c0cc';
+    ctx.fillRect(0, BEDROCK_Y + 2, WORLD_W, 2);
+    ctx.fillStyle = '#6c7782';
+    ctx.fillRect(0, BEDROCK_Y + 4, WORLD_W, 1);
 
-    ctx.fillStyle = '#0e0c0a';
-    ctx.fillRect(0, BEDROCK_Y, WORLD_W, 2);
+    ctx.fillStyle = '#201915';
+    ctx.fillRect(0, BEDROCK_Y, WORLD_W, 1.5);
 
     this.canvasTex.refresh();
   }
@@ -1320,94 +1320,123 @@ export class DestructibleTerrain {
     ctx.save();
     ctx.clip();
 
-    if (this.undergroundCanvas && tun.kind !== 'overpass') {
-      ctx.drawImage(this.undergroundCanvas, 0, 0);
-    } else if (pattern) {
-      ctx.fillStyle = pattern;
-      ctx.fillRect(spanX0, tun.roofTopY - 10, spanX1 - spanX0, tun.ceilingY - tun.roofTopY + 30);
-    } else {
-      ctx.fillStyle = '#3d2c22';
-      ctx.fillRect(spanX0, tun.roofTopY - 10, spanX1 - spanX0, tun.ceilingY - tun.roofTopY + 30);
-    }
-
     if (tun.kind === 'overpass') {
-      // Steel bridge girder tint & horizontal plate seam
-      ctx.fillStyle = 'rgba(42, 37, 34, 0.45)';
-      ctx.fillRect(spanX0, tun.roofTopY, spanX1 - spanX0, tun.ceilingY - tun.roofTopY + 10);
+      // Clean flat 2D riveted steel bridge girder body matching container/support palette
+      ctx.fillStyle = '#4c4641';
+      ctx.fillRect(spanX0, tun.roofTopY - 6, spanX1 - spanX0, tun.ceilingY - tun.roofTopY + 18);
 
-      // Top deck plate highlight
-      ctx.fillStyle = 'rgba(156, 94, 48, 0.55)';
-      ctx.fillRect(spanX0, tun.roofTopY, spanX1 - spanX0, 12);
+      // Subtle horizontal weathering plate band
+      ctx.fillStyle = 'rgba(138, 78, 40, 0.22)';
+      ctx.fillRect(spanX0, tun.roofTopY + 14, spanX1 - spanX0, 18);
 
-      // Crisp metallic top-edge highlight on steel overpass
+      // Top rusted steel deck flange
+      ctx.fillStyle = '#6f4e37';
+      ctx.fillRect(spanX0, tun.roofTopY, spanX1 - spanX0, 11);
+      ctx.fillStyle = '#201915';
+      ctx.fillRect(spanX0, tun.roofTopY + 11, spanX1 - spanX0, 1);
+
+      // Crisp 2-pixel warm top-edge rim highlight (inside top rim)
       ctx.beginPath();
       for (let x = spanX0; x <= spanX1; x += 2) {
-        const ty = this.getTunnelRoofProfileY(tun, x) + 2.5;
+        const ty = this.getTunnelRoofProfileY(tun, x) + 1.8;
         if (x === spanX0) ctx.moveTo(x, ty);
         else ctx.lineTo(x, ty);
       }
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = '#bccad6';
+      ctx.lineWidth = 2.0;
+      ctx.strokeStyle = '#e8b36e';
       ctx.stroke();
 
-      // Vertical rib seams along the bridge span
-      ctx.strokeStyle = 'rgba(20, 15, 12, 0.55)';
-      ctx.lineWidth = 2;
+      // 2D vertical steel I-beam ribs along bridge span
       for (let rx = spanX0 + 28; rx < spanX1 - 14; rx += 36) {
-        ctx.beginPath();
-        ctx.moveTo(rx, tun.roofTopY + 10);
-        ctx.lineTo(rx, tun.ceilingY);
-        ctx.stroke();
+        ctx.fillStyle = '#3d3732';
+        ctx.fillRect(rx - 2.5, tun.roofTopY + 12, 5, tun.ceilingY - tun.roofTopY);
+        ctx.fillStyle = 'rgba(196, 174, 150, 0.16)';
+        ctx.fillRect(rx - 2.5, tun.roofTopY + 12, 1.5, tun.ceilingY - tun.roofTopY);
+        ctx.fillStyle = '#201915';
+        ctx.fillRect(rx - 3, tun.roofTopY + 12, 1, tun.ceilingY - tun.roofTopY);
+        ctx.fillRect(rx + 2, tun.roofTopY + 12, 1, tun.ceilingY - tun.roofTopY);
       }
     } else {
-      // Earth/scrap crust highlight along mound or citadel terrace top
+      if (this.undergroundCanvas) {
+        ctx.drawImage(this.undergroundCanvas, 0, 0);
+      } else if (pattern) {
+        ctx.fillStyle = pattern;
+        ctx.fillRect(spanX0, tun.roofTopY - 10, spanX1 - spanX0, tun.ceilingY - tun.roofTopY + 30);
+      } else {
+        ctx.fillStyle = '#3d2c22';
+        ctx.fillRect(spanX0, tun.roofTopY - 10, spanX1 - spanX0, tun.ceilingY - tun.roofTopY + 30);
+      }
+
+      // 2D steel-armored deck plate on citadel or earth crust on mound
       ctx.beginPath();
       for (let x = spanX0; x <= spanX1; x += 4) {
-        const ty = this.getTunnelRoofProfileY(tun, x) + 8;
+        const ty = this.getTunnelRoofProfileY(tun, x) + 6;
         if (x === spanX0) ctx.moveTo(x, ty);
         else ctx.lineTo(x, ty);
       }
-      ctx.lineWidth = 14;
-      ctx.strokeStyle = tun.kind === 'citadel' ? 'rgba(92, 96, 102, 0.72)' : 'rgba(148, 82, 38, 0.60)';
+      ctx.lineWidth = 10;
+      ctx.strokeStyle = tun.kind === 'citadel' ? '#4d535a' : 'rgba(138, 76, 38, 0.62)';
       ctx.stroke();
 
-      // Crisp top-edge highlight defining walkable roof collision surface
+      if (tun.kind === 'citadel') {
+        ctx.beginPath();
+        for (let x = spanX0; x <= spanX1; x += 4) {
+          const ty = this.getTunnelRoofProfileY(tun, x) + 11;
+          if (x === spanX0) ctx.moveTo(x, ty);
+          else ctx.lineTo(x, ty);
+        }
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = '#201915';
+        ctx.stroke();
+      }
+
+      // Crisp 2-pixel warm top-edge rim highlight defining walkable roof surface
       ctx.beginPath();
       for (let x = spanX0; x <= spanX1; x += 2) {
-        const ty = this.getTunnelRoofProfileY(tun, x) + 2.5;
+        const ty = this.getTunnelRoofProfileY(tun, x) + 1.8;
         if (x === spanX0) ctx.moveTo(x, ty);
         else ctx.lineTo(x, ty);
       }
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = tun.kind === 'citadel' ? '#b8c5d1' : '#e2a45c';
+      ctx.lineWidth = 2.0;
+      ctx.strokeStyle = tun.kind === 'citadel' ? '#dfc194' : '#ebb672';
       ctx.stroke();
     }
 
-    // Shadowed steel arch lining along the tunnel ceiling underside
+    // Crisp 2D arched steel soffit fascia along the tunnel ceiling underside
     ctx.beginPath();
     for (let x = spanX0; x <= spanX1; x += 4) {
-      const by = this.getTunnelCeilingY(tun, x) - 6;
+      const by = this.getTunnelCeilingY(tun, x) - 3.5;
       if (x === spanX0) ctx.moveTo(x, by);
       else ctx.lineTo(x, by);
     }
-    ctx.lineWidth = 14;
-    ctx.strokeStyle = 'rgba(22, 18, 16, 0.88)';
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = '#2d2622';
+    ctx.stroke();
+
+    ctx.beginPath();
+    for (let x = spanX0; x <= spanX1; x += 4) {
+      const by = this.getTunnelCeilingY(tun, x) - 7;
+      if (x === spanX0) ctx.moveTo(x, by);
+      else ctx.lineTo(x, by);
+    }
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = '#201915';
     ctx.stroke();
 
     // Rivets along tunnel ceiling beam
-    ctx.fillStyle = '#8b735b';
+    ctx.fillStyle = '#927b63';
     for (let rx = spanX0 + 14; rx < spanX1 - 10; rx += 22) {
-      const ry = this.getTunnelCeilingY(tun, rx) - 7;
+      const ry = this.getTunnelCeilingY(tun, rx) - 3.8;
       ctx.beginPath();
-      ctx.arc(rx, ry, 2.2, 0, Math.PI * 2);
+      ctx.arc(rx, ry, 1.5, 0, Math.PI * 2);
       ctx.fill();
     }
 
     ctx.restore();
 
-    // Crisp dark border around roof & arch ceiling
-    ctx.lineWidth = 3.2;
-    ctx.strokeStyle = '#1b120d';
+    // Subtle 2D vector outline around roof & arch ceiling
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#201915';
     ctx.stroke();
     ctx.restore();
   }
@@ -1415,7 +1444,7 @@ export class DestructibleTerrain {
   private drawTower(
     ctx: CanvasRenderingContext2D,
     tw: TowerSpec,
-    pattern: CanvasPattern | null,
+    _pattern: CanvasPattern | null,
   ): void {
     const x0 = Math.floor(tw.x - tw.width * 0.5);
     const x1 = Math.ceil(tw.x + tw.width * 0.5);
@@ -1487,89 +1516,206 @@ export class DestructibleTerrain {
     ctx.save();
     ctx.clip();
 
-    ctx.fillStyle = '#47362b';
+    // Clean flat 2D weathered metal plate base matching containers & trestle supports
+    ctx.fillStyle = tw.style === 'gantry' ? '#4d4742' : '#52453b';
     ctx.fillRect(x0, topY, tw.width, tw.height + 10);
 
     // Subtle rusted plate weathering bands
-    ctx.fillStyle = 'rgba(116, 66, 36, 0.28)';
+    ctx.fillStyle = 'rgba(138, 76, 38, 0.28)';
     for (let wy = topY + 18; wy < botY; wy += 44) {
       ctx.fillRect(x0, wy, tw.width, 16);
     }
 
-    // Metallic industrial plating tint & side highlight/shadow bevel
-    const sideGrad = ctx.createLinearGradient(x0, 0, x1, 0);
-    sideGrad.addColorStop(0, 'rgba(175, 118, 72, 0.34)');
-    sideGrad.addColorStop(0.25, 'rgba(65, 52, 44, 0.35)');
-    sideGrad.addColorStop(0.8, 'rgba(35, 28, 24, 0.48)');
-    sideGrad.addColorStop(1, 'rgba(16, 12, 10, 0.72)');
-    ctx.fillStyle = sideGrad;
-    ctx.fillRect(x0, topY, tw.width, tw.height + 10);
+    // Flat 2D stepped cel-shading edge strips (replaces muddy 3D cylinder gradient)
+    ctx.fillStyle = 'rgba(202, 174, 144, 0.18)';
+    ctx.fillRect(x0, topY, 10, tw.height + 10);
+    ctx.fillStyle = 'rgba(22, 17, 14, 0.24)';
+    ctx.fillRect(x1 - 10, topY, 10, tw.height + 10);
 
-    // Horizontal steel plate tiers
-    ctx.strokeStyle = 'rgba(20, 14, 11, 0.65)';
-    ctx.lineWidth = 2;
+    // Central structural vertical spine with subtle 1px edges
+    ctx.fillStyle = '#3c342e';
+    ctx.fillRect(tw.x - 3, topY + 14, 6, tw.height - 16);
+    ctx.fillStyle = 'rgba(32, 25, 21, 0.65)';
+    ctx.fillRect(tw.x - 3, topY + 14, 1, tw.height - 16);
+    ctx.fillRect(tw.x + 2, topY + 14, 1, tw.height - 16);
+
+    // Horizontal steel plate tiers & 2D framed girder X-bracing
     for (let py = topY + 34; py < botY - 8; py += 38) {
-      ctx.beginPath();
-      ctx.moveTo(x0, py);
-      ctx.lineTo(x1, py);
-      ctx.stroke();
-
-      // Diagonal truss X-bracing on tall gantry tiers
+      // Diagonal 2D girder X-bracing with gusset plates on tall gantry tiers
       if (tw.style === 'gantry' && py + 38 < botY) {
-        ctx.strokeStyle = 'rgba(22, 17, 14, 0.55)';
-        ctx.lineWidth = 3;
+        const bxL = x0 + 11;
+        const bxR = x1 - 11;
+        const byT = py + 2;
+        const byB = py + 35;
+
+        // Outer subtle outline of struts
+        ctx.lineCap = 'butt';
+        ctx.strokeStyle = '#201915';
+        ctx.lineWidth = 6.2;
         ctx.beginPath();
-        ctx.moveTo(x0 + 10, py + 2);
-        ctx.lineTo(x1 - 10, py + 36);
-        ctx.moveTo(x1 - 10, py + 2);
-        ctx.lineTo(x0 + 10, py + 36);
+        ctx.moveTo(bxL, byT);
+        ctx.lineTo(bxR, byB);
+        ctx.moveTo(bxR, byT);
+        ctx.lineTo(bxL, byB);
         ctx.stroke();
-        ctx.strokeStyle = 'rgba(20, 14, 11, 0.65)';
-        ctx.lineWidth = 2;
+
+        // Inner steel strut fill
+        ctx.strokeStyle = '#6c6258';
+        ctx.lineWidth = 3.8;
+        ctx.beginPath();
+        ctx.moveTo(bxL, byT);
+        ctx.lineTo(bxR, byB);
+        ctx.moveTo(bxR, byT);
+        ctx.lineTo(bxL, byB);
+        ctx.stroke();
+
+        // Center gusset plate
+        ctx.fillStyle = '#8b6a3b';
+        ctx.fillRect(tw.x - 5, (byT + byB) * 0.5 - 4, 10, 8);
+        ctx.strokeStyle = '#201915';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(tw.x - 5, (byT + byB) * 0.5 - 4, 10, 8);
       }
 
+      // Horizontal steel plate seam + subtle 1px highlight
+      ctx.fillStyle = '#201915';
+      ctx.fillRect(x0, py, tw.width, 1.2);
+      ctx.fillStyle = 'rgba(202, 178, 152, 0.22)';
+      ctx.fillRect(x0, py + 1.2, tw.width, 1);
+
       // Rivet dots below seam
-      ctx.fillStyle = 'rgba(168, 134, 102, 0.65)';
+      ctx.fillStyle = '#9c846b';
       for (let rx = x0 + 10; rx <= x1 - 10; rx += 14) {
         ctx.beginPath();
-        ctx.arc(rx, py + 6, 1.7, 0, Math.PI * 2);
+        ctx.arc(rx, py + 5.5, 1.5, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // Vertical structural rib
-    ctx.fillStyle = 'rgba(25, 20, 17, 0.45)';
-    ctx.fillRect(tw.x - 4, topY + 14, 8, tw.height - 16);
+    // Subtle 2D vector surface wear: faint rust streaks, light edge scratches, and minimal stencil decals
+    const rand = this.createSeededRng(this.seedOffset * 31 + Math.round(tw.x));
+
+    // Faint vertical rust streaks dripping from seam rivets & upper collar
+    for (let sIdx = 0; sIdx < 6; sIdx++) {
+      const rx = x0 + 10 + rand() * Math.max(8, tw.width - 20);
+      const ry = topY + 8 + rand() * Math.max(20, tw.height * 0.65);
+      const rw = 1.6 + rand() * 1.8;
+      const rh = 14 + rand() * 20;
+      const streakGrad = ctx.createLinearGradient(0, ry, 0, ry + rh);
+      streakGrad.addColorStop(0, 'rgba(136, 58, 22, 0.34)');
+      streakGrad.addColorStop(0.55, 'rgba(122, 50, 20, 0.16)');
+      streakGrad.addColorStop(1, 'rgba(122, 50, 20, 0)');
+      ctx.fillStyle = streakGrad;
+      ctx.beginPath();
+      ctx.moveTo(rx - rw * 0.5, ry);
+      ctx.lineTo(rx + rw * 0.5, ry);
+      ctx.lineTo(rx + rw * 0.18, ry + rh);
+      ctx.lineTo(rx - rw * 0.18, ry + rh);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Light edge scratches along side bevels & plate corners
+    ctx.lineCap = 'round';
+    for (let cIdx = 0; cIdx < 6; cIdx++) {
+      const onLeft = cIdx % 2 === 0;
+      const sx = onLeft ? x0 + 5 + rand() * 10 : x1 - 5 - rand() * 10;
+      const sy = topY + 24 + rand() * Math.max(24, tw.height - 44);
+      const len = 6 + rand() * 7;
+      const ang = (onLeft ? -0.28 : 0.28) + (rand() - 0.5) * 0.32;
+      const ex = sx + (onLeft ? 1 : -1) * Math.cos(ang) * len;
+      const ey = sy + Math.sin(ang) * len;
+
+      ctx.strokeStyle = 'rgba(20, 15, 12, 0.24)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy + 1);
+      ctx.lineTo(ex, ey + 1);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(226, 232, 238, 0.30)';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+    }
+
+    // Minimal stencil decal on upper-mid plate bay
+    const isLeftSide = tw.x < WORLD_W * 0.5;
+    const stencilText =
+      tw.style === 'smokestack'
+        ? isLeftSide
+          ? 'STK-01'
+          : 'STK-02'
+        : tw.style === 'gantry'
+          ? isLeftSide
+            ? 'GNT-01'
+            : 'GNT-02'
+          : tw.style === 'watchtower'
+            ? isLeftSide
+              ? 'WT-01'
+              : 'WT-02'
+            : 'BNK-01';
+    const stencilY =
+      tw.style === 'gantry'
+        ? topY + Math.round(tw.height * 0.68)
+        : topY + Math.round(tw.height * 0.30);
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(236, 222, 198, 0.28)';
+    ctx.font = 'bold 9px "ChakraPetch", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(stencilText, tw.x, stencilY);
+    // Tiny stencil accent bar above/below code
+    ctx.fillStyle = 'rgba(232, 178, 92, 0.25)';
+    ctx.fillRect(tw.x - 12, stencilY - 7, 24, 1.5);
+    ctx.restore();
 
     // Industrial hazard bands near top (and mid-deck for multi-tier gantries)
     if (tw.style !== 'bunker') {
       const bands = tw.style === 'gantry' ? [0.11, 0.54] : [0.14];
       for (const bFrac of bands) {
         const bandY = topY + Math.round(tw.height * bFrac);
-        ctx.fillStyle = '#b97722';
-        ctx.fillRect(x0, bandY, tw.width, 9);
-        ctx.fillStyle = '#241c17';
-        for (let hx = x0 - 12; hx < x1 + 12; hx += 16) {
+        ctx.fillStyle = '#c48224';
+        ctx.fillRect(x0, bandY, tw.width, 8);
+        ctx.fillStyle = '#241d18';
+        for (let hx = x0 - 12; hx < x1 + 12; hx += 15) {
           ctx.beginPath();
-          ctx.moveTo(hx, bandY + 9);
-          ctx.lineTo(hx + 7, bandY);
-          ctx.lineTo(hx + 12, bandY);
-          ctx.lineTo(hx + 5, bandY + 9);
+          ctx.moveTo(hx, bandY + 8);
+          ctx.lineTo(hx + 6, bandY);
+          ctx.lineTo(hx + 11, bandY);
+          ctx.lineTo(hx + 5, bandY + 8);
           ctx.closePath();
           ctx.fill();
         }
+        ctx.fillStyle = '#201915';
+        ctx.fillRect(x0, bandY, tw.width, 1);
+        ctx.fillRect(x0, bandY + 8, tw.width, 1);
       }
     }
 
-    // Rusted top armor cap highlight
-    ctx.fillStyle = 'rgba(164, 96, 48, 0.65)';
+    // Gantry mid-tier catwalk shelf 2px warm rim highlight
+    if (tw.style === 'gantry') {
+      const midTop = topY + Math.round(tw.height * 0.52);
+      ctx.fillStyle = '#e0ab6a';
+      ctx.fillRect(x0 + 1, midTop + 1, tw.width - 2, 1.8);
+    }
+
+    // Rusted top armor cap & crisp 2-pixel warm top rim highlight
+    ctx.fillStyle = '#734a30';
     ctx.fillRect(x0, topY, tw.width, 7);
+    ctx.fillStyle = '#ebb672';
+    ctx.fillRect(x0, topY + 1.2, tw.width, 2.0);
+    ctx.fillStyle = '#201915';
+    ctx.fillRect(x0, topY + 7, tw.width, 1);
 
     ctx.restore();
 
     buildPoly();
-    ctx.lineWidth = 3.5;
-    ctx.strokeStyle = '#1b120d';
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#201915';
     ctx.stroke();
     ctx.restore();
   }
@@ -1589,7 +1735,7 @@ export class DestructibleTerrain {
       const botY = tun.floorY + 8;
 
       // Shadowed recessed back-wall plate inside tunnel
-      g.fillStyle(0x211914, 0.62);
+      g.fillStyle(0x211914, 0.58);
       g.fillRect(x0 + 8, topY, x1 - x0 - 16, botY - topY);
 
       // Vertical recessed steel H-beam support pillars (behind tanks)
@@ -1602,16 +1748,24 @@ export class DestructibleTerrain {
               ? tun.x0 + 16
               : tun.x1 - 28
             : tun.x0 + 20 + (i * (span - 52)) / (pillarCount - 1);
-        g.fillStyle(0x2d231d, 0.85);
+        g.fillStyle(0x312822, 0.88);
         g.fillRect(px, topY, 12, botY - topY);
-        g.lineStyle(2, 0x16110e, 0.85);
+        g.fillStyle(0x463a31, 0.7);
+        g.fillRect(px + 2, topY, 3, botY - topY);
+        g.lineStyle(1.1, 0x1b1511, 0.85);
         g.strokeRect(px, topY, 12, botY - topY);
 
-        // Diagonal gusset brace at top of pillar
-        g.lineStyle(4, 0x382b23, 0.85);
+        // 2D gusset bracket at top of pillar
+        const dir = i === 0 ? 1 : -1;
+        const bx = dir === 1 ? px + 12 : px;
+        g.fillStyle(0x3b3028, 0.9);
         g.beginPath();
-        g.moveTo(px + 6, topY + 28);
-        g.lineTo(px + (i === 0 ? 28 : -16), topY + 4);
+        g.moveTo(bx, topY + 26);
+        g.lineTo(bx + dir * 20, topY + 4);
+        g.lineTo(bx, topY + 4);
+        g.closePath();
+        g.fillPath();
+        g.lineStyle(1, 0x1b1511, 0.8);
         g.strokePath();
       }
     }
@@ -2219,13 +2373,13 @@ export class DestructibleTerrain {
               data[p + 1] = Math.round(data[p + 1] * 0.16 + 18 * 0.84);
               data[p + 2] = Math.round(data[p + 2] * 0.16 + 13 * 0.84);
             } else if (ad <= 6 && topFacing) {
-              // Crisp top-edge surface highlight defining collision edge
-              const hr = mat === 3 ? 230 : 228;
-              const hg = mat === 3 ? 184 : 162;
-              const hb = mat === 3 ? 112 : 90;
-              data[p] = Math.round(data[p] * 0.28 + hr * 0.72);
-              data[p + 1] = Math.round(data[p + 1] * 0.28 + hg * 0.72);
-              data[p + 2] = Math.round(data[p + 2] * 0.28 + hb * 0.72);
+              // Crisp 2-pixel warm top-edge highlight defining collision edge
+              const hr = mat === 3 ? 236 : 235;
+              const hg = mat === 3 ? 190 : 182;
+              const hb = mat === 3 ? 122 : 114;
+              data[p] = Math.round(data[p] * 0.24 + hr * 0.76);
+              data[p + 1] = Math.round(data[p + 1] * 0.24 + hg * 0.76);
+              data[p + 2] = Math.round(data[p + 2] * 0.24 + hb * 0.76);
             } else if (ad <= 8) {
               // Warm scorched ember/rust crust on walls & under-rim
               data[p] = Math.round(data[p] * 0.58 + 118 * 0.42);
@@ -2578,9 +2732,9 @@ export class DestructibleTerrain {
             data[p + 1] = Math.round(data[p + 1] * 0.16 + 18 * 0.84);
             data[p + 2] = Math.round(data[p + 2] * 0.16 + 13 * 0.84);
           } else if (ad <= 6 && this.isTopFacingSurface(gx, gy)) {
-            data[p] = Math.round(data[p] * 0.25 + 226 * 0.75);
-            data[p + 1] = Math.round(data[p + 1] * 0.25 + 164 * 0.75);
-            data[p + 2] = Math.round(data[p + 2] * 0.25 + 92 * 0.75);
+            data[p] = Math.round(data[p] * 0.24 + 235 * 0.76);
+            data[p + 1] = Math.round(data[p + 1] * 0.24 + 182 * 0.76);
+            data[p + 2] = Math.round(data[p + 2] * 0.24 + 114 * 0.76);
           } else if (ad <= 10) {
             // Subtle warm crust transition below the top highlight
             data[p] = Math.round(data[p] * 0.76 + 148 * 0.24);
