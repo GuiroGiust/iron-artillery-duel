@@ -1,0 +1,1080 @@
+import Phaser from 'phaser';
+import { AiDifficulty, MatchStats, ScreenState, ShellType, TankState, TurnPhase, WindState } from './types';
+import { WEAPON_ORDER, WEAPONS } from './weapons';
+
+export interface HudCallbacks {
+  onStartGame: () => void;
+  onPlayAgain: () => void;
+  onSelectDifficulty: (difficulty: AiDifficulty) => void;
+  onSelectWeapon: (weapon: ShellType) => void;
+  onToggleMute: () => boolean;
+  onFirePointerDown: () => void;
+  onFirePointerUp: () => void;
+  onAngleAdjust: (deltaDeg: number) => void;
+}
+
+const DIFFICULTY_INFO: Record<AiDifficulty, { label: string; sub: string; desc: string; color: number }> = {
+  recruit: {
+    label: 'RECRUIT',
+    sub: 'EASY',
+    desc: 'RECRUIT (EASY): Wide shot spread  •  Ignores wind  •  Minimal movement',
+    color: 0x7cb342,
+  },
+  veteran: {
+    label: 'VETERAN',
+    sub: 'MEDIUM',
+    desc: 'VETERAN (MEDIUM): Moderate accuracy  •  Partial wind read  •  Adapts',
+    color: 0xe09f3e,
+  },
+  ace: {
+    label: 'ACE',
+    sub: 'HARD',
+    desc: 'ACE (HARD): Full wind ballistics  •  Obstacle clearance  •  Tactical move',
+    color: 0xe35442,
+  },
+};
+
+export class GameHud {
+  private scene: Phaser.Scene;
+  private cb: HudCallbacks;
+
+  private playerPlate!: Phaser.GameObjects.Container;
+  private playerPlateBg!: Phaser.GameObjects.Graphics;
+  private playerHpFill!: Phaser.GameObjects.Rectangle;
+  private playerHpText!: Phaser.GameObjects.Text;
+
+  private enemyPlate!: Phaser.GameObjects.Container;
+  private enemyPlateBg!: Phaser.GameObjects.Graphics;
+  private enemyTitleText!: Phaser.GameObjects.Text;
+  private enemyHpFill!: Phaser.GameObjects.Rectangle;
+  private enemyHpText!: Phaser.GameObjects.Text;
+
+  private turnBanner!: Phaser.GameObjects.Container;
+  private turnBannerBg!: Phaser.GameObjects.Graphics;
+  private turnLabel!: Phaser.GameObjects.Text;
+  private turnSubLabel!: Phaser.GameObjects.Text;
+  private turnTimerText!: Phaser.GameObjects.Text;
+  private turnTimerTrough!: Phaser.GameObjects.Rectangle;
+  private turnTimerFill!: Phaser.GameObjects.Rectangle;
+
+  private windBadge!: Phaser.GameObjects.Container;
+  private windBadgeBg!: Phaser.GameObjects.Graphics;
+  private windArrowGfx!: Phaser.GameObjects.Graphics;
+  private windSpeedText!: Phaser.GameObjects.Text;
+
+  private muteBtn!: Phaser.GameObjects.Container;
+  private muteBg!: Phaser.GameObjects.Graphics;
+  private muteLabel!: Phaser.GameObjects.Text;
+
+  private controlBar!: Phaser.GameObjects.Container;
+  private controlBg!: Phaser.GameObjects.Graphics;
+  private weaponBar!: Phaser.GameObjects.Container;
+  private weaponCards!: Record<
+    ShellType,
+    {
+      container: Phaser.GameObjects.Container;
+      bg: Phaser.GameObjects.Graphics;
+      keyBadge: Phaser.GameObjects.Text;
+      nameText: Phaser.GameObjects.Text;
+      subText: Phaser.GameObjects.Text;
+    }
+  >;
+  private angleValueText!: Phaser.GameObjects.Text;
+  private angleMinusBtn!: Phaser.GameObjects.Container;
+  private anglePlusBtn!: Phaser.GameObjects.Container;
+  private powerFill!: Phaser.GameObjects.Rectangle;
+  private powerLastMarker!: Phaser.GameObjects.Rectangle;
+  private powerPctText!: Phaser.GameObjects.Text;
+  private fireBtn!: Phaser.GameObjects.Container;
+  private fireBtnBg!: Phaser.GameObjects.Graphics;
+  private fireBtnText!: Phaser.GameObjects.Text;
+  private controlsHint!: Phaser.GameObjects.Text;
+  private flightPrompt!: Phaser.GameObjects.Container;
+  private flightPromptBg!: Phaser.GameObjects.Graphics;
+  private flightPromptText!: Phaser.GameObjects.Text;
+
+  private titleBackdrop!: Phaser.GameObjects.Rectangle;
+  private titleOverlay!: Phaser.GameObjects.Container;
+  private titleCard!: Phaser.GameObjects.Graphics;
+  private titleHeading!: Phaser.GameObjects.Text;
+  private titleSub!: Phaser.GameObjects.Text;
+  private diffButtons!: Record<
+    AiDifficulty,
+    {
+      container: Phaser.GameObjects.Container;
+      bg: Phaser.GameObjects.Graphics;
+      label: Phaser.GameObjects.Text;
+      sub: Phaser.GameObjects.Text;
+    }
+  >;
+  private diffDescText!: Phaser.GameObjects.Text;
+  private titlePillsText!: Phaser.GameObjects.Text;
+  private startBtn!: Phaser.GameObjects.Container;
+  private startBtnBg!: Phaser.GameObjects.Graphics;
+  private startBtnText!: Phaser.GameObjects.Text;
+
+  private goBackdrop!: Phaser.GameObjects.Rectangle;
+  private gameOverOverlay!: Phaser.GameObjects.Container;
+  private goCard!: Phaser.GameObjects.Graphics;
+  private goTitle!: Phaser.GameObjects.Text;
+  private goSubtitle!: Phaser.GameObjects.Text;
+  private goStatsText!: Phaser.GameObjects.Text;
+  private playAgainBtn!: Phaser.GameObjects.Container;
+  private playAgainBg!: Phaser.GameObjects.Graphics;
+  private playAgainText!: Phaser.GameObjects.Text;
+
+  private selectedDifficulty: AiDifficulty = 'veteran';
+  private selectedWeapon: ShellType = 'he';
+  private lastShotPower: number | null = null;
+  private lastPlayerActive: boolean | null = null;
+  private lastEnemyActive: boolean | null = null;
+  private lastBannerColor: number | null = null;
+  private lastFireCharging: boolean | null = null;
+  private lastRenderedWindKey = '';
+
+  constructor(scene: Phaser.Scene, cb: HudCallbacks, initialDifficulty: AiDifficulty = 'veteran') {
+    this.scene = scene;
+    this.cb = cb;
+    this.selectedDifficulty = initialDifficulty;
+    this.createElements();
+    this.layout(scene.scale.width, scene.scale.height);
+  }
+
+  public getRootObjects(): Phaser.GameObjects.GameObject[] {
+    return [
+      this.playerPlate,
+      this.enemyPlate,
+      this.turnBanner,
+      this.windBadge,
+      this.muteBtn,
+      this.controlBar,
+      this.flightPrompt,
+      this.titleBackdrop,
+      this.titleOverlay,
+      this.goBackdrop,
+      this.gameOverOverlay,
+    ];
+  }
+
+  private createElements(): void {
+    const fontFamily = '"ChakraPetch", sans-serif';
+
+    // Player Plate
+    this.playerPlate = this.scene.add.container(0, 0).setDepth(100);
+    this.playerPlateBg = this.scene.add.graphics();
+    const pTitle = this.scene.add
+      .text(12, 8, 'YOU  •  IRON VANGUARD', {
+        fontFamily,
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#8fc2f5',
+      })
+      .setOrigin(0, 0);
+    const pHpTrough = this.scene.add.rectangle(12, 27, 134, 14, 0x2d241e).setOrigin(0, 0);
+    this.playerHpFill = this.scene.add.rectangle(13, 28, 132, 12, 0x3a82c9).setOrigin(0, 0);
+    this.playerHpText = this.scene.add
+      .text(204, 27, '100 / 100', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#f2eadc',
+      })
+      .setOrigin(1, 0);
+    this.playerPlate.add([
+      this.playerPlateBg,
+      pTitle,
+      pHpTrough,
+      this.playerHpFill,
+      this.playerHpText,
+    ]);
+
+    // Enemy Plate
+    this.enemyPlate = this.scene.add.container(0, 0).setDepth(100);
+    this.enemyPlateBg = this.scene.add.graphics();
+    this.enemyTitleText = this.scene.add
+      .text(12, 8, 'AI • VETERAN', {
+        fontFamily,
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#ef8f77',
+      })
+      .setOrigin(0, 0);
+    const eHpTrough = this.scene.add.rectangle(12, 27, 134, 14, 0x2d241e).setOrigin(0, 0);
+    this.enemyHpFill = this.scene.add.rectangle(13, 28, 132, 12, 0xd94b3b).setOrigin(0, 0);
+    this.enemyHpText = this.scene.add
+      .text(204, 27, '100 / 100', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#f2eadc',
+      })
+      .setOrigin(1, 0);
+    this.enemyPlate.add([
+      this.enemyPlateBg,
+      this.enemyTitleText,
+      eHpTrough,
+      this.enemyHpFill,
+      this.enemyHpText,
+    ]);
+
+    // Turn Banner with integrated Turn Timer
+    this.turnBanner = this.scene.add.container(0, 0).setDepth(100);
+    this.turnBannerBg = this.scene.add.graphics();
+    this.turnLabel = this.scene.add
+      .text(0, -13, 'YOUR TURN', {
+        fontFamily,
+        fontSize: '17px',
+        fontStyle: 'bold',
+        color: '#f6d478',
+      })
+      .setOrigin(0.5, 0.5);
+    this.turnSubLabel = this.scene.add
+      .text(-106, 8, 'TURN 1', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#b8a99a',
+      })
+      .setOrigin(0, 0.5);
+    this.turnTimerText = this.scene.add
+      .text(106, 8, 'TIME 25s', {
+        fontFamily,
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#f6d478',
+      })
+      .setOrigin(1, 0.5);
+    this.turnTimerTrough = this.scene.add.rectangle(-108, 21, 216, 5, 0x2b221c).setOrigin(0, 0);
+    this.turnTimerFill = this.scene.add.rectangle(-108, 21, 216, 5, 0x5b9fe3).setOrigin(0, 0);
+    this.turnBanner.add([
+      this.turnBannerBg,
+      this.turnLabel,
+      this.turnSubLabel,
+      this.turnTimerText,
+      this.turnTimerTrough,
+      this.turnTimerFill,
+    ]);
+
+    // Top-screen Wind Indicator Badge (centered below Turn Banner)
+    this.windBadge = this.scene.add.container(0, 0).setDepth(100);
+    this.windBadgeBg = this.scene.add.graphics();
+    const windTag = this.scene.add
+      .text(-94, 0, 'WIND', {
+        fontFamily,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#a89a8d',
+      })
+      .setOrigin(0, 0.5);
+    this.windArrowGfx = this.scene.add.graphics();
+    this.windSpeedText = this.scene.add
+      .text(94, 0, 'CALM', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#f2e6d4',
+      })
+      .setOrigin(1, 0.5);
+    this.windBadge.add([this.windBadgeBg, windTag, this.windArrowGfx, this.windSpeedText]);
+
+    // Mute Button
+    this.muteBtn = this.scene.add.container(0, 0).setDepth(100);
+    this.muteBg = this.scene.add.graphics();
+    this.muteLabel = this.scene.add
+      .text(0, 0, 'SFX ON', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#e8dccb',
+      })
+      .setOrigin(0.5, 0.5);
+    this.muteBtn.add([this.muteBg, this.muteLabel]);
+    this.muteBtn
+      .setSize(68, 32)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerdown', () => {
+        const muted = this.cb.onToggleMute();
+        this.muteLabel.setText(muted ? 'MUTED' : 'SFX ON');
+        this.muteLabel.setColor(muted ? '#d8705e' : '#e8dccb');
+      });
+
+    // === BOTTOM-CENTER CONTROL BAR + WEAPON SELECTOR ===
+    this.controlBar = this.scene.add.container(0, 0).setDepth(100);
+
+    this.weaponBar = this.scene.add.container(0, -58);
+    this.weaponCards = {} as GameHud['weaponCards'];
+    const cardSpacing = 144;
+    const halfSpan = (WEAPON_ORDER.length - 1) * 0.5;
+    for (let i = 0; i < WEAPON_ORDER.length; i++) {
+      const wId = WEAPON_ORDER[i];
+      const spec = WEAPONS[wId];
+      const cx = (i - halfSpan) * cardSpacing;
+      const card = this.scene.add.container(cx, 0);
+      const bg = this.scene.add.graphics();
+      const keyBadge = this.scene.add
+        .text(-63, 0, `[${spec.keyHint}]`, {
+          fontFamily,
+          fontSize: '11px',
+          fontStyle: 'bold',
+          color: '#b8a99a',
+        })
+        .setOrigin(0, 0.5);
+      const icon = this.scene.add
+        .image(-33, 0, spec.textureKey)
+        .setScale(0.105)
+        .setOrigin(0.5, 0.5);
+      const nameText = this.scene.add
+        .text(-16, -7, spec.name, {
+          fontFamily,
+          fontSize: '12px',
+          fontStyle: 'bold',
+          color: '#f2e6d4',
+        })
+        .setOrigin(0, 0.5);
+      const subText = this.scene.add
+        .text(-16, 9, spec.subtitle, {
+          fontFamily,
+          fontSize: '9px',
+          fontStyle: 'bold',
+          color: '#a89a8d',
+        })
+        .setOrigin(0, 0.5);
+
+      card.add([bg, keyBadge, icon, nameText, subText]);
+      card
+        .setSize(138, 42)
+        .setInteractive({ useHandCursor: true })
+        .on('pointerdown', () => {
+          this.cb.onSelectWeapon(wId);
+        });
+
+      this.weaponBar.add(card);
+      this.weaponCards[wId] = { container: card, bg, keyBadge, nameText, subText };
+    }
+
+    this.controlBg = this.scene.add.graphics();
+    this.controlBg.fillStyle(0x1b1511, 0.9);
+    this.controlBg.lineStyle(2, 0x7c6047, 1);
+    this.controlBg.fillRoundedRect(-272, -30, 544, 60, 10);
+    this.controlBg.strokeRoundedRect(-272, -30, 544, 60, 10);
+
+    const angleTag = this.scene.add
+      .text(-195, -14, 'BARREL', {
+        fontFamily,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#a89a8d',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.angleValueText = this.scene.add
+      .text(-195, 6, '45°', {
+        fontFamily,
+        fontSize: '20px',
+        fontStyle: 'bold',
+        color: '#f2e6d0',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.angleMinusBtn = this.makeSmallBtn(-244, 0, '-', () => this.cb.onAngleAdjust(-2));
+    this.anglePlusBtn = this.makeSmallBtn(-146, 0, '+', () => this.cb.onAngleAdjust(2));
+
+    const pwrTag = this.scene.add
+      .text(-22, -14, 'SHOT POWER', {
+        fontFamily,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#a89a8d',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.powerPctText = this.scene.add
+      .text(68, -14, 'READY', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#f6d478',
+      })
+      .setOrigin(1, 0.5);
+
+    const powerTrough = this.scene.add.rectangle(-95, -2, 166, 16, 0x2b221c).setOrigin(0, 0).setStrokeStyle(1, 0x5c4a3c);
+    this.powerFill = this.scene.add.rectangle(-93, 0, 162, 12, 0xe0a836).setOrigin(0, 0).setScale(0, 1);
+    this.powerLastMarker = this.scene.add.rectangle(-95, 6, 3, 18, 0xffffff, 0.9).setVisible(false);
+
+    this.fireBtn = this.scene.add.container(166, 0);
+    this.fireBtnBg = this.scene.add.graphics();
+    this.drawFireBtn(false);
+    this.fireBtnText = this.scene.add
+      .text(0, 0, 'HOLD TO FIRE', {
+        fontFamily,
+        fontSize: '15px',
+        fontStyle: 'bold',
+        color: '#1b130e',
+      })
+      .setOrigin(0.5, 0.5);
+    this.fireBtn.add([this.fireBtnBg, this.fireBtnText]);
+    this.fireBtn
+      .setSize(134, 44)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerdown', () => this.cb.onFirePointerDown())
+      .on('pointerup', () => this.cb.onFirePointerUp())
+      .on('pointerout', () => this.cb.onFirePointerUp());
+
+    this.controlsHint = this.scene.add
+      .text(0, 44, 'A/D Move  •  W/S Aim  •  1-4 Shell  •  Hold SPACE to Fire', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#d8cbb8',
+      })
+      .setOrigin(0.5, 0.5)
+      .setShadow(0, 2, 'rgba(0,0,0,0.85)', 3);
+
+    this.controlBar.add([
+      this.weaponBar,
+      this.controlBg,
+      angleTag,
+      this.angleValueText,
+      this.angleMinusBtn,
+      this.anglePlusBtn,
+      pwrTag,
+      this.powerPctText,
+      powerTrough,
+      this.powerFill,
+      this.powerLastMarker,
+      this.fireBtn,
+      this.controlsHint,
+    ]);
+    this.refreshWeaponCards(false);
+
+    // Mid-flight scatter split prompt
+    this.flightPrompt = this.scene.add.container(0, 0).setDepth(100).setVisible(false);
+    this.flightPromptBg = this.scene.add.graphics();
+    this.flightPromptBg.fillStyle(0x1f1611, 0.9);
+    this.flightPromptBg.lineStyle(2, 0xff7b47, 1);
+    this.flightPromptBg.fillRoundedRect(-176, -18, 352, 36, 8);
+    this.flightPromptBg.strokeRoundedRect(-176, -18, 352, 36, 8);
+    this.flightPromptText = this.scene.add
+      .text(0, 0, 'PRESS SPACE OR CLICK TO SPLIT SHELL!', {
+        fontFamily,
+        fontSize: '14px',
+        fontStyle: 'bold',
+        color: '#ffb088',
+      })
+      .setOrigin(0.5, 0.5);
+    this.flightPrompt.add([this.flightPromptBg, this.flightPromptText]);
+
+    // === TITLE OVERLAY ===
+    this.titleBackdrop = this.scene.add.rectangle(0, 0, 1280, 720, 0x110c09, 0.45).setOrigin(0, 0).setDepth(199);
+    this.titleOverlay = this.scene.add.container(0, 0).setDepth(200);
+    this.titleCard = this.scene.add.graphics();
+    this.titleCard.fillStyle(0x1f1713, 0.92);
+    this.titleCard.lineStyle(3, 0xb87638, 1);
+    this.titleCard.fillRoundedRect(-296, -166, 592, 332, 12);
+    this.titleCard.strokeRoundedRect(-296, -166, 592, 332, 12);
+
+    this.titleHeading = this.scene.add
+      .text(0, -118, 'IRON ARTILLERY DUEL', {
+        fontFamily,
+        fontSize: '40px',
+        fontStyle: 'bold',
+        color: '#f2d084',
+      })
+      .setOrigin(0.5, 0.5)
+      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
+
+    this.titleSub = this.scene.add
+      .text(0, -78, 'TURN-BASED SCRAP YARD TANK COMBAT', {
+        fontFamily,
+        fontSize: '14px',
+        fontStyle: 'bold',
+        color: '#c8bba8',
+        letterSpacing: 2,
+      })
+      .setOrigin(0.5, 0.5);
+
+    const diffHeader = this.scene.add
+      .text(0, -44, 'SELECT AI OPPONENT DIFFICULTY', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#a89a8d',
+        letterSpacing: 1.5,
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.diffButtons = {} as GameHud['diffButtons'];
+    const diffs: AiDifficulty[] = ['recruit', 'veteran', 'ace'];
+    for (let i = 0; i < diffs.length; i++) {
+      const diff = diffs[i];
+      const info = DIFFICULTY_INFO[diff];
+      const bx = (i - 1) * 172;
+      const by = -6;
+      const container = this.scene.add.container(bx, by);
+      const bg = this.scene.add.graphics();
+      const label = this.scene.add
+        .text(0, -7, info.label, {
+          fontFamily,
+          fontSize: '16px',
+          fontStyle: 'bold',
+          color: '#f2e6d4',
+        })
+        .setOrigin(0.5, 0.5);
+      const sub = this.scene.add
+        .text(0, 12, info.sub, {
+          fontFamily,
+          fontSize: '11px',
+          fontStyle: 'bold',
+          color: '#b8a99a',
+        })
+        .setOrigin(0.5, 0.5);
+      container.add([bg, label, sub]);
+      container
+        .setSize(156, 48)
+        .setInteractive({ useHandCursor: true })
+        .on('pointerdown', () => {
+          this.setDifficulty(diff);
+          this.cb.onSelectDifficulty(diff);
+        });
+      this.diffButtons[diff] = { container, bg, label, sub };
+    }
+
+    this.diffDescText = this.scene.add
+      .text(0, 34, DIFFICULTY_INFO[this.selectedDifficulty].desc, {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#dfd2c2',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.titlePillsText = this.scene.add
+      .text(0, 64, 'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE', {
+        fontFamily,
+        fontSize: '13px',
+        fontStyle: 'bold',
+        color: '#e59f5c',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.startBtn = this.scene.add.container(0, 118);
+    this.startBtnBg = this.scene.add.graphics();
+    this.drawPrimaryBtn(this.startBtnBg, 224, 50, false);
+    this.startBtnText = this.scene.add
+      .text(0, 0, 'START BATTLE', {
+        fontFamily,
+        fontSize: '20px',
+        fontStyle: 'bold',
+        color: '#1b120c',
+      })
+      .setOrigin(0.5, 0.5);
+    this.startBtn.add([this.startBtnBg, this.startBtnText]);
+    this.startBtn
+      .setSize(224, 50)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerover', () => this.drawPrimaryBtn(this.startBtnBg, 224, 50, true))
+      .on('pointerout', () => this.drawPrimaryBtn(this.startBtnBg, 224, 50, false))
+      .on('pointerdown', () => this.cb.onStartGame());
+
+    this.titleOverlay.add([
+      this.titleCard,
+      this.titleHeading,
+      this.titleSub,
+      diffHeader,
+      this.diffButtons.recruit.container,
+      this.diffButtons.veteran.container,
+      this.diffButtons.ace.container,
+      this.diffDescText,
+      this.titlePillsText,
+      this.startBtn,
+    ]);
+    this.refreshDifficultyButtons();
+
+    // === GAME OVER OVERLAY ===
+    this.goBackdrop = this.scene.add.rectangle(0, 0, 1280, 720, 0x0f0b09, 0.58).setOrigin(0, 0).setDepth(209).setVisible(false);
+    this.gameOverOverlay = this.scene.add.container(0, 0).setDepth(210).setVisible(false);
+    this.goCard = this.scene.add.graphics();
+    this.goCard.fillStyle(0x1f1713, 0.94);
+    this.goCard.lineStyle(3, 0xc7803c, 1);
+    this.goCard.fillRoundedRect(-260, -128, 520, 256, 12);
+    this.goCard.strokeRoundedRect(-260, -128, 520, 256, 12);
+
+    this.goTitle = this.scene.add
+      .text(0, -78, 'VICTORY', {
+        fontFamily,
+        fontSize: '44px',
+        fontStyle: 'bold',
+        color: '#f2d084',
+      })
+      .setOrigin(0.5, 0.5)
+      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
+
+    this.goSubtitle = this.scene.add
+      .text(0, -34, 'ENEMY TANK SHATTERED INTO SCRAP', {
+        fontFamily,
+        fontSize: '15px',
+        fontStyle: 'bold',
+        color: '#d4c8b8',
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.goStatsText = this.scene.add
+      .text(0, 14, '', {
+        fontFamily,
+        fontSize: '15px',
+        color: '#f2e6d4',
+        align: 'center',
+        lineSpacing: 6,
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.playAgainBtn = this.scene.add.container(0, 86);
+    this.playAgainBg = this.scene.add.graphics();
+    this.drawPrimaryBtn(this.playAgainBg, 220, 52, false);
+    this.playAgainText = this.scene.add
+      .text(0, 0, 'PLAY AGAIN', {
+        fontFamily,
+        fontSize: '20px',
+        fontStyle: 'bold',
+        color: '#1b120c',
+      })
+      .setOrigin(0.5, 0.5);
+    this.playAgainBtn.add([this.playAgainBg, this.playAgainText]);
+    this.playAgainBtn
+      .setSize(220, 52)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerover', () => this.drawPrimaryBtn(this.playAgainBg, 220, 52, true))
+      .on('pointerout', () => this.drawPrimaryBtn(this.playAgainBg, 220, 52, false))
+      .on('pointerdown', () => this.cb.onPlayAgain());
+
+    this.gameOverOverlay.add([
+      this.goCard,
+      this.goTitle,
+      this.goSubtitle,
+      this.goStatsText,
+      this.playAgainBtn,
+    ]);
+
+    this.playerPlate.setScrollFactor(0, 0, true);
+    this.enemyPlate.setScrollFactor(0, 0, true);
+    this.turnBanner.setScrollFactor(0, 0, true);
+    this.windBadge.setScrollFactor(0, 0, true);
+    this.muteBtn.setScrollFactor(0, 0, true);
+    this.controlBar.setScrollFactor(0, 0, true);
+    this.weaponBar.setScrollFactor(0, 0, true);
+    for (const wId of WEAPON_ORDER) {
+      this.weaponCards[wId].container.setScrollFactor(0, 0, true);
+    }
+    this.angleMinusBtn.setScrollFactor(0, 0, true);
+    this.anglePlusBtn.setScrollFactor(0, 0, true);
+    this.fireBtn.setScrollFactor(0, 0, true);
+    this.flightPrompt.setScrollFactor(0, 0, true);
+    this.titleBackdrop.setScrollFactor(0, 0);
+    this.titleOverlay.setScrollFactor(0, 0, true);
+    for (const d of diffs) {
+      this.diffButtons[d].container.setScrollFactor(0, 0, true);
+    }
+    this.startBtn.setScrollFactor(0, 0, true);
+    this.goBackdrop.setScrollFactor(0, 0);
+    this.gameOverOverlay.setScrollFactor(0, 0, true);
+    this.playAgainBtn.setScrollFactor(0, 0, true);
+  }
+
+  public setDifficulty(difficulty: AiDifficulty): void {
+    this.selectedDifficulty = difficulty;
+    this.refreshDifficultyButtons();
+  }
+
+  public setMapName(mapName: string): void {
+    if (this.titleSub) {
+      this.titleSub.setText(`SECTOR: ${mapName}  •  SCRAP YARD TANK COMBAT`);
+    }
+  }
+
+  public setWeapon(weapon: ShellType, locked = false): void {
+    this.selectedWeapon = weapon;
+    this.refreshWeaponCards(locked);
+  }
+
+  private refreshWeaponCards(locked: boolean): void {
+    if (!this.weaponCards) return;
+    for (const wId of WEAPON_ORDER) {
+      const card = this.weaponCards[wId];
+      const spec = WEAPONS[wId];
+      const active = wId === this.selectedWeapon;
+
+      card.bg.clear();
+      card.bg.fillStyle(active ? 0x2f241c : 0x1a1410, active ? 0.96 : 0.88);
+      card.bg.lineStyle(active ? 2.5 : 1.5, active ? spec.colorNum : 0x5c4a3c, locked && !active ? 0.5 : 1);
+      card.bg.fillRoundedRect(-69, -21, 138, 42, 7);
+      card.bg.strokeRoundedRect(-69, -21, 138, 42, 7);
+
+      if (active) {
+        card.bg.fillStyle(spec.colorNum, 0.16);
+        card.bg.fillRoundedRect(-67, -19, 134, 38, 6);
+      }
+
+      card.keyBadge.setColor(active ? spec.colorHex : '#8d7d70');
+      card.nameText.setColor(active ? '#fff3dc' : '#cfc2b2');
+      card.subText.setColor(active ? spec.colorHex : '#8e8073');
+      card.container.setAlpha(locked && !active ? 0.55 : 1);
+    }
+  }
+
+  private refreshDifficultyButtons(): void {
+    if (!this.diffButtons) return;
+    const diffs: AiDifficulty[] = ['recruit', 'veteran', 'ace'];
+    for (const d of diffs) {
+      const btn = this.diffButtons[d];
+      const info = DIFFICULTY_INFO[d];
+      const active = d === this.selectedDifficulty;
+      btn.bg.clear();
+      btn.bg.fillStyle(active ? info.color : 0x2a211b, active ? 0.95 : 0.9);
+      btn.bg.lineStyle(2, active ? 0xffe4a0 : 0x6f5b4a, 1);
+      btn.bg.fillRoundedRect(-78, -24, 156, 48, 8);
+      btn.bg.strokeRoundedRect(-78, -24, 156, 48, 8);
+      btn.label.setColor(active ? '#18110b' : '#f2e6d4');
+      btn.sub.setColor(active ? '#2c1d12' : '#9c8c7e');
+    }
+    this.diffDescText.setText(DIFFICULTY_INFO[this.selectedDifficulty].desc);
+    this.enemyTitleText.setText(`AI  •  ${DIFFICULTY_INFO[this.selectedDifficulty].label}`);
+  }
+
+  private makeSmallBtn(x: number, y: number, label: string, onClick: () => void): Phaser.GameObjects.Container {
+    const c = this.scene.add.container(x, y);
+    const bg = this.scene.add.graphics();
+    bg.fillStyle(0x3a2f28, 1);
+    bg.lineStyle(2, 0x8f7458, 1);
+    bg.fillRoundedRect(-14, -14, 28, 28, 5);
+    bg.strokeRoundedRect(-14, -14, 28, 28, 5);
+    const txt = this.scene.add
+      .text(0, -1, label, {
+        fontFamily: '"ChakraPetch", sans-serif',
+        fontSize: '18px',
+        fontStyle: 'bold',
+        color: '#f2e6d4',
+      })
+      .setOrigin(0.5, 0.5);
+    c.add([bg, txt]);
+    c.setSize(28, 28).setInteractive({ useHandCursor: true }).on('pointerdown', onClick);
+    return c;
+  }
+
+  private drawPrimaryBtn(g: Phaser.GameObjects.Graphics, w: number, h: number, hover: boolean): void {
+    g.clear();
+    g.fillStyle(hover ? 0xf6c358 : 0xe09f3e, 1);
+    g.lineStyle(3, 0x261910, 1);
+    g.fillRoundedRect(-w / 2, -h / 2, w, h, 8);
+    g.strokeRoundedRect(-w / 2, -h / 2, w, h, 8);
+    g.lineStyle(2, hover ? 0xffe4a0 : 0xf4c472, 0.7);
+    g.strokeRoundedRect(-w / 2 + 3, -h / 2 + 3, w - 6, h - 6, 6);
+  }
+
+  private drawFireBtn(charging: boolean): void {
+    this.fireBtnBg.clear();
+    this.fireBtnBg.fillStyle(charging ? 0xff7043 : 0xe59c38, 1);
+    this.fireBtnBg.lineStyle(2, 0x261a12, 1);
+    this.fireBtnBg.fillRoundedRect(-67, -22, 134, 44, 7);
+    this.fireBtnBg.strokeRoundedRect(-67, -22, 134, 44, 7);
+  }
+
+  private drawPlateBg(g: Phaser.GameObjects.Graphics, w: number, h: number, borderColor: number): void {
+    g.clear();
+    g.fillStyle(0x1a1512, 0.88);
+    g.lineStyle(2, borderColor, 1);
+    g.fillRoundedRect(0, 0, w, h, 8);
+    g.strokeRoundedRect(0, 0, w, h, 8);
+  }
+
+  private drawTurnBannerBox(borderColor: number): void {
+    this.turnBannerBg.clear();
+    this.turnBannerBg.fillStyle(0x1c1612, 0.88);
+    this.turnBannerBg.lineStyle(2, borderColor, 1);
+    this.turnBannerBg.fillRoundedRect(-124, -28, 248, 60, 8);
+    this.turnBannerBg.strokeRoundedRect(-124, -28, 248, 60, 8);
+  }
+
+  private drawWindIndicator(wind: WindState): void {
+    const key = `${wind.direction}:${wind.speedMph}`;
+    if (key === this.lastRenderedWindKey) return;
+    this.lastRenderedWindKey = key;
+
+    const absMph = wind.speedMph;
+    const isCalm = wind.direction === 'calm' || absMph === 0;
+    const colorNum = isCalm
+      ? 0x9c8c7e
+      : absMph < 9
+        ? 0xa9cb62
+        : absMph < 17
+          ? 0xf6d478
+          : 0xff7043;
+    const colorHex = isCalm
+      ? '#b8a99a'
+      : absMph < 9
+        ? '#b8e06c'
+        : absMph < 17
+          ? '#f6d478'
+          : '#ff825c';
+
+    this.windBadgeBg.clear();
+    this.windBadgeBg.fillStyle(0x1c1612, 0.9);
+    this.windBadgeBg.lineStyle(2, isCalm ? 0x5c4f42 : colorNum, 0.95);
+    this.windBadgeBg.fillRoundedRect(-108, -14, 216, 28, 7);
+    this.windBadgeBg.strokeRoundedRect(-108, -14, 216, 28, 7);
+
+    this.windArrowGfx.clear();
+    if (isCalm) {
+      this.windArrowGfx.lineStyle(2.5, 0x9c8c7e, 0.9);
+      this.windArrowGfx.beginPath();
+      this.windArrowGfx.moveTo(-18, 0);
+      this.windArrowGfx.lineTo(14, 0);
+      this.windArrowGfx.strokePath();
+      this.windArrowGfx.fillStyle(0x9c8c7e, 1);
+      this.windArrowGfx.fillCircle(-2, 0, 3.5);
+      this.windSpeedText.setText('CALM').setColor('#b8a99a');
+    } else {
+      const dir = wind.direction === 'right' ? 1 : -1;
+      const strength01 = Phaser.Math.Clamp(absMph / 24, 0.25, 1);
+      const halfLen = 14 + Math.round(strength01 * 20); // 19..34 px half-span -> 38..68 px arrow
+      const centerX = -6;
+      const tailX = centerX - dir * halfLen;
+      const tipX = centerX + dir * halfLen;
+
+      // Dark outline behind arrow for high contrast
+      this.windArrowGfx.lineStyle(5, 0x100c09, 0.85);
+      this.windArrowGfx.beginPath();
+      this.windArrowGfx.moveTo(tailX, 0);
+      this.windArrowGfx.lineTo(tipX - dir * 5, 0);
+      this.windArrowGfx.strokePath();
+
+      // Colored shaft
+      this.windArrowGfx.lineStyle(3, colorNum, 1);
+      this.windArrowGfx.beginPath();
+      this.windArrowGfx.moveTo(tailX, 0);
+      this.windArrowGfx.lineTo(tipX - dir * 5, 0);
+      this.windArrowGfx.strokePath();
+
+      // Crisp triangular arrowhead
+      this.windArrowGfx.fillStyle(colorNum, 1);
+      this.windArrowGfx.fillTriangle(
+        tipX,
+        0,
+        tipX - dir * 11,
+        -6,
+        tipX - dir * 11,
+        6,
+      );
+
+      // Speed chevron ticks on tail for strong wind
+      if (absMph >= 12) {
+        this.windArrowGfx.lineStyle(2, colorNum, 0.85);
+        this.windArrowGfx.beginPath();
+        this.windArrowGfx.moveTo(tailX + dir * 4, -4);
+        this.windArrowGfx.lineTo(tailX + dir * 8, 0);
+        this.windArrowGfx.lineTo(tailX + dir * 4, 4);
+        this.windArrowGfx.strokePath();
+      }
+
+      this.windSpeedText.setText(`${absMph} MPH`).setColor(colorHex);
+    }
+  }
+
+  public layout(viewW: number, viewH: number): void {
+    const pad = Math.max(12, Math.min(20, Math.round(viewW * 0.018)));
+    const compact = viewW < 900 || viewH < 480;
+
+    this.playerPlate.setPosition(pad, pad);
+    this.playerPlate.setScale(compact ? 0.82 : 1);
+
+    const plateW = 216;
+    const muteW = 68;
+    const scaleE = compact ? 0.82 : 1;
+    this.muteBtn.setPosition(viewW - pad - muteW / 2, pad + 18);
+    this.muteBg.clear();
+    this.muteBg.fillStyle(0x211a16, 0.88);
+    this.muteBg.lineStyle(2, 0x6f5b4a, 1);
+    this.muteBg.fillRoundedRect(-muteW / 2, -16, muteW, 32, 6);
+    this.muteBg.strokeRoundedRect(-muteW / 2, -16, muteW, 32, 6);
+
+    if (viewW < 640) {
+      this.enemyPlate.setPosition(viewW - pad - plateW * scaleE, pad + 42);
+      this.turnBanner.setPosition(viewW * 0.5, pad + 96);
+      this.turnBanner.setScale(0.86);
+      this.windBadge.setPosition(viewW * 0.5, pad + 140);
+      this.windBadge.setScale(0.86);
+    } else {
+      this.enemyPlate.setPosition(viewW - pad - muteW - 10 - plateW * scaleE, pad);
+      const bannerScale = compact ? 0.82 : 1;
+      const bannerY = pad + (compact ? 25 : 29);
+      this.turnBanner.setPosition(viewW * 0.5, bannerY);
+      this.turnBanner.setScale(bannerScale);
+      this.windBadge.setPosition(viewW * 0.5, bannerY + (compact ? 42 : 50));
+      this.windBadge.setScale(bannerScale);
+    }
+    this.enemyPlate.setScale(scaleE);
+
+    const barScale = Phaser.Math.Clamp(Math.min((viewW - 20) / 576, viewH / 460), 0.56, 1);
+    this.controlBar.setScale(barScale);
+    this.controlBar.setPosition(viewW * 0.5, viewH - Math.round(58 * barScale) - 10);
+
+    this.flightPrompt.setScale(barScale);
+    this.flightPrompt.setPosition(viewW * 0.5, viewH - Math.round(34 * barScale) - 10);
+
+    this.titleBackdrop.setSize(viewW, viewH);
+    this.goBackdrop.setSize(viewW, viewH);
+
+    const modalScale = Phaser.Math.Clamp(Math.min(viewW / 680, viewH / 420), 0.58, 1);
+    this.titleOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
+    this.gameOverOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
+  }
+
+  public setLastShotPower(power01: number | null): void {
+    this.lastShotPower = power01;
+  }
+
+  public updateState(
+    screen: ScreenState,
+    phase: TurnPhase,
+    turnNumber: number,
+    turnTimeLeft: number,
+    turnTimeMax: number,
+    player: TankState,
+    enemy: TankState,
+    chargePower01: number,
+    isCharging: boolean,
+    stats: MatchStats,
+    wind: WindState,
+    difficulty: AiDifficulty,
+    selectedWeapon: ShellType,
+    aiWeapon: ShellType,
+    showSplitHint: boolean,
+  ): void {
+    if (this.selectedDifficulty !== difficulty) {
+      this.setDifficulty(difficulty);
+    }
+
+    const showTitle = screen === 'title';
+    const showGo = screen === 'gameover';
+    const showPlay = screen !== 'title';
+    this.titleBackdrop.setVisible(showTitle);
+    this.titleOverlay.setVisible(showTitle);
+    this.goBackdrop.setVisible(showGo);
+    this.gameOverOverlay.setVisible(showGo);
+    this.playerPlate.setVisible(showPlay);
+    this.enemyPlate.setVisible(showPlay);
+    this.turnBanner.setVisible(showPlay);
+    this.windBadge.setVisible(showPlay);
+    this.muteBtn.setVisible(showPlay);
+    this.controlBar.setVisible(screen === 'playing' && phase === 'player_aim');
+    this.flightPrompt.setVisible(screen === 'playing' && phase === 'player_projectile' && showSplitHint);
+
+    if (showGo) {
+      const won = stats.winner === 'player';
+      const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
+      this.goTitle.setText(won ? 'VICTORY' : 'DEFEAT');
+      this.goTitle.setColor(won ? '#f2d084' : '#e46958');
+      this.goSubtitle.setText(
+        won ? `AI (${diffLabel}) SHATTERED INTO SCRAP` : `DEFEATED BY ${diffLabel} AI`,
+      );
+      this.goStatsText.setText(
+        `Difficulty: ${diffLabel}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
+          `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`,
+      );
+      return;
+    }
+
+    if (screen !== 'playing') return;
+
+    this.drawWindIndicator(wind);
+
+    const playerActive = phase === 'player_aim' || phase === 'player_projectile';
+    if (this.lastPlayerActive !== playerActive) {
+      this.lastPlayerActive = playerActive;
+      this.drawPlateBg(this.playerPlateBg, 216, 54, playerActive ? 0x5b9fe3 : 0x5c4f42);
+    }
+
+    const pHpRatio = Phaser.Math.Clamp(player.hp / player.maxHp, 0, 1);
+    this.playerHpFill.setFillStyle(pHpRatio > 0.35 ? 0x3a82c9 : 0xd94836);
+    this.playerHpFill.setScale(pHpRatio, 1);
+    this.playerHpText.setText(`${Math.ceil(player.hp)} / ${player.maxHp}`);
+
+    const enemyActive = phase === 'ai_turn' || phase === 'ai_projectile';
+    if (this.lastEnemyActive !== enemyActive) {
+      this.lastEnemyActive = enemyActive;
+      this.drawPlateBg(this.enemyPlateBg, 216, 54, enemyActive ? 0xe46b56 : 0x5c4f42);
+    }
+
+    const eHpRatio = Phaser.Math.Clamp(enemy.hp / enemy.maxHp, 0, 1);
+    this.enemyHpFill.setScale(eHpRatio, 1);
+    this.enemyHpText.setText(`${Math.ceil(enemy.hp)} / ${enemy.maxHp}`);
+
+    let bannerColor = 0x7c6855;
+    if (phase === 'player_aim') {
+      bannerColor = turnTimeLeft <= 5 ? 0xe35442 : 0x5b9fe3;
+      this.turnLabel.setText('YOUR TURN').setColor('#a6d4ff');
+    } else if (phase === 'player_projectile' || phase === 'ai_projectile') {
+      bannerColor = 0xe5a245;
+      this.turnLabel.setText('SHELL IN FLIGHT').setColor('#ffd480');
+    } else if (phase === 'ai_turn') {
+      bannerColor = 0xd95948;
+      this.turnLabel.setText('ENEMY TURN').setColor('#ff9d8f');
+    } else {
+      this.turnLabel.setText('SETTLING').setColor('#dfd2c2');
+    }
+    if (this.lastBannerColor !== bannerColor) {
+      this.lastBannerColor = bannerColor;
+      this.drawTurnBannerBox(bannerColor);
+    }
+
+    const activeShell =
+      phase === 'ai_turn' || phase === 'ai_projectile' ? WEAPONS[aiWeapon].shortTag : WEAPONS[selectedWeapon].shortTag;
+    this.turnSubLabel.setText(`TURN ${turnNumber} • ${activeShell}`);
+
+    if (phase === 'player_aim') {
+      const timeRatio = Phaser.Math.Clamp(turnTimeLeft / Math.max(1, turnTimeMax), 0, 1);
+      const timeStr = turnTimeLeft < 10 ? `${turnTimeLeft.toFixed(1)}s` : `${Math.ceil(turnTimeLeft)}s`;
+      const urgent = turnTimeLeft <= 5;
+      const warn = turnTimeLeft <= 10;
+      this.turnTimerText
+        .setText(`TIME ${timeStr}`)
+        .setColor(urgent ? '#ff644e' : warn ? '#ffae42' : '#f6d478');
+      this.turnTimerTrough.setVisible(true);
+      this.turnTimerFill
+        .setVisible(true)
+        .setFillStyle(urgent ? 0xe35442 : warn ? 0xe59c38 : 0x5b9fe3)
+        .setScale(timeRatio, 1);
+    } else {
+      this.turnTimerText.setText('--').setColor('#8d7f72');
+      this.turnTimerTrough.setVisible(true);
+      this.turnTimerFill.setVisible(false);
+    }
+
+    if (phase === 'player_aim') {
+      if (this.selectedWeapon !== selectedWeapon || this.lastFireCharging !== isCharging) {
+        this.setWeapon(selectedWeapon, isCharging);
+      }
+
+      this.angleValueText.setText(`${Math.round(player.barrelAngleDeg)}°`);
+      const pwr = isCharging ? chargePower01 : 0;
+      const pct = Math.round(pwr * 100);
+      this.powerPctText.setText(isCharging ? `${pct}%` : 'READY');
+
+      const barColor = pwr < 0.5 ? 0xe0a836 : pwr < 0.85 ? 0xe8732c : 0xe03c2b;
+      this.powerFill.setFillStyle(barColor);
+      this.powerFill.setScale(pwr, 1);
+
+      if (this.lastShotPower !== null) {
+        this.powerLastMarker.setVisible(true);
+        this.powerLastMarker.setPosition(-93 + 162 * this.lastShotPower, 6);
+      } else {
+        this.powerLastMarker.setVisible(false);
+      }
+
+      if (this.lastFireCharging !== isCharging) {
+        this.lastFireCharging = isCharging;
+        this.drawFireBtn(isCharging);
+      }
+      this.fireBtnText.setText(isCharging ? 'CHARGING...' : 'HOLD TO FIRE');
+    }
+  }
+}

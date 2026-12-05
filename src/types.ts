@@ -1,0 +1,278 @@
+export type ScreenState = 'title' | 'playing' | 'gameover';
+
+export type AiDifficulty = 'recruit' | 'veteran' | 'ace';
+
+export type ShellType = 'he' | 'scatter' | 'ap' | 'acid';
+
+export type MapVariantId = 'scrap_canyon' | 'twin_gantries' | 'armored_citadel' | 'sunken_depot';
+
+export type TurnPhase =
+  | 'title'
+  | 'player_aim'
+  | 'player_projectile'
+  | 'ai_turn'
+  | 'ai_projectile'
+  | 'settling'
+  | 'gameover';
+
+export interface TankState {
+  id: 'player' | 'enemy';
+  name: string;
+  x: number;
+  y: number;
+  vy: number;
+  grounded: boolean;
+  slopeAngle: number;
+  barrelAngleDeg: number; // Elevation angle above horizontal (0..85)
+  hp: number;
+  maxHp: number;
+  facing: 1 | -1;
+  smokeTimer: number;
+  fallStartY: number;
+}
+
+export interface BarrelObstacle {
+  id: number;
+  x: number;
+  y: number;
+  vy: number;
+  grounded: boolean;
+  width: number;
+  height: number;
+  sprite: Phaser.GameObjects.Image;
+}
+
+export interface SupportBlock {
+  id: number;
+  x: number;
+  y: number;
+  vy: number;
+  grounded: boolean;
+  fallStartY: number;
+  width: number;
+  height: number;
+  hp: number;
+  maxHp: number;
+  sprite: Phaser.GameObjects.Image;
+  hpBg: Phaser.GameObjects.Rectangle;
+  hpBar: Phaser.GameObjects.Rectangle;
+}
+
+export interface ContainerBlock {
+  id: number;
+  x: number;
+  y: number;
+  vy: number;
+  grounded: boolean;
+  fallStartY: number;
+  tiltAngle: number;
+  width: number;
+  height: number;
+  hp: number;
+  maxHp: number;
+  variant: 'rust' | 'slate';
+  sprite: Phaser.GameObjects.Image;
+  hpBg: Phaser.GameObjects.Rectangle;
+  hpBar: Phaser.GameObjects.Rectangle;
+}
+
+export interface ArmoredBlockEntity {
+  id: number;
+  x: number;
+  y: number;
+  vy: number;
+  grounded: boolean;
+  fallStartY: number;
+  width: number;
+  height: number;
+  hp: number;
+  maxHp: number;
+  style: 'bunker' | 'shield' | 'cap';
+  sprite: Phaser.GameObjects.Image;
+  hpBg: Phaser.GameObjects.Rectangle;
+  hpBar: Phaser.GameObjects.Rectangle;
+}
+
+export interface BarrierSegment {
+  id: number;
+  level: number;
+  x: number;
+  y: number;
+  vy: number;
+  grounded: boolean;
+  fallStartY: number;
+  width: number;
+  baseWidth: number;
+  height: number;
+  hp: number;
+  maxHp: number;
+  sprite: Phaser.GameObjects.Image;
+  hpBg: Phaser.GameObjects.Rectangle;
+  hpBar: Phaser.GameObjects.Rectangle;
+}
+
+export interface ProjectileState {
+  active: boolean;
+  owner: 'player' | 'enemy';
+  shellType: ShellType;
+  isBomblet: boolean;
+  hasSplit: boolean;
+  penetrationLeft: number;
+  boredDistance: number;
+  inSolid: boolean;
+  piercedContainers: number[];
+  piercedSupports: number[];
+  piercedArmoredBlocks: number[];
+  piercedBarrierSegments: number[];
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  ricochetCount: number;
+  ricochetCooldown: number;
+  trailTimer: number;
+  sprite: Phaser.GameObjects.Image;
+}
+
+export interface MatchStats {
+  turns: number;
+  playerShots: number;
+  playerDirectHits: number;
+  playerDamageDealt: number;
+  winner: 'player' | 'enemy' | null;
+  difficulty: AiDifficulty;
+}
+
+export interface WindState {
+  accel: number; // px/s^2 horizontal acceleration (+ right, - left)
+  speedMph: number;
+  direction: 'left' | 'right' | 'calm';
+}
+
+export interface GameDebugState {
+  screen: ScreenState;
+  phase: TurnPhase;
+  difficulty: AiDifficulty;
+  mapVariant: MapVariantId;
+  mapName: string;
+  selectedWeapon: ShellType;
+  aiSelectedWeapon: ShellType;
+  barrierIntactPct: number;
+  armoredIntegrityPct: number;
+  turn: number;
+  turnTimeLeft: number;
+  turnTimeMax: number;
+  wind: WindState;
+  score: number;
+  lives: number;
+  isCharging: boolean;
+  chargePower: number;
+  containersCount: number;
+  supportsCount: number;
+  armoredBlocksCount: number;
+  barrierSegmentsCount: number;
+  barrelsCount: number;
+  projectilesCount: number;
+  containers: {
+    id: number;
+    x: number;
+    y: number;
+    hp: number;
+    grounded: boolean;
+  }[];
+  supports: {
+    id: number;
+    x: number;
+    y: number;
+    hp: number;
+    grounded: boolean;
+  }[];
+  armoredBlocks: {
+    id: number;
+    x: number;
+    y: number;
+    hp: number;
+    style: string;
+    grounded: boolean;
+  }[];
+  barrierSegments: {
+    id: number;
+    level: number;
+    x: number;
+    y: number;
+    hp: number;
+    grounded: boolean;
+  }[];
+  barrels: {
+    id: number;
+    x: number;
+    y: number;
+    groundY: number;
+    elevationAboveGround: number;
+    grounded: boolean;
+  }[];
+  player: {
+    x: number;
+    y: number;
+    hp: number;
+    angle: number;
+    grounded: boolean;
+  };
+  enemy: {
+    x: number;
+    y: number;
+    hp: number;
+    angle: number;
+    grounded: boolean;
+  };
+  projectile: {
+    active: boolean;
+    shellType: ShellType;
+    isBomblet: boolean;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    ricochets: number;
+  } | null;
+}
+
+export interface GameHandle {
+  state: GameDebugState;
+  sim(seconds: number): void;
+  pause(): void;
+  resume(): void;
+  setTestParams?(
+    params: Partial<{
+      playerHp: number;
+      enemyHp: number;
+      difficulty: AiDifficulty;
+      windAccel: number;
+      selectedWeapon: ShellType;
+      mapVariant: MapVariantId;
+    }>,
+  ): void;
+}
+
+declare global {
+  interface Window {
+    game?: GameHandle;
+    pillowfort?: {
+      storage?: {
+        get<T = unknown>(key: string, defaultValue?: T): Promise<T | null>;
+        set<T>(key: string, value: T): Promise<T>;
+      };
+      gamepad?: {
+        setControls(controls: {
+          dpad?: true | 'arrows' | 'wasd';
+          a?: true | string | { label: string; key: string };
+          b?: true | string | { label: string; key: string };
+          x?: true | string | { label: string; key: string };
+          y?: true | string | { label: string; key: string };
+        } | null): void;
+      };
+      multiplayer?: unknown;
+    };
+  }
+}
