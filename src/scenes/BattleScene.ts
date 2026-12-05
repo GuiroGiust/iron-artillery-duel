@@ -337,8 +337,31 @@ export class BattleScene extends Phaser.Scene {
         },
         onSelectWeapon: (weapon) => this.selectPlayerWeapon(weapon),
         onToggleMute: () => this.audio.toggleMute(),
+        onToggleBgmMute: () => {
+          this.audio.unlockAndStartAmbience();
+          const bgmMuted = this.audio.toggleBgmMute();
+          this.audio.playSfx('turret_click', 0.4, bgmMuted ? 0.85 : 1.1);
+          this.syncHud();
+          return bgmMuted;
+        },
+        onTogglePause: () => this.togglePause(),
+        onResumeGame: () => {
+          this.audio.unlockAndStartAmbience();
+          this.audio.playSfx('turret_click', 0.4, 1.05);
+          this.setPaused(false);
+        },
+        onRestartMatch: () => {
+          this.audio.unlockAndStartAmbience();
+          this.audio.playSfx('turret_click', 0.4, 1.0);
+          this.restartMatch();
+        },
+        onMainMenu: () => {
+          this.audio.unlockAndStartAmbience();
+          this.audio.playSfx('turret_click', 0.4, 0.9);
+          this.returnToMenu();
+        },
         onFirePointerDown: () => {
-          if (this.phase === 'player_aim') {
+          if (!this.paused && this.phase === 'player_aim') {
             this.audio.unlockAndStartAmbience();
             this.pointerFiring = true;
           }
@@ -346,13 +369,13 @@ export class BattleScene extends Phaser.Scene {
         onFirePointerUp: () => {
           if (this.pointerFiring) {
             this.pointerFiring = false;
-            if (this.phase === 'player_aim' && this.isCharging) {
+            if (!this.paused && this.phase === 'player_aim' && this.isCharging) {
               this.fireCurrentPlayerShot();
             }
           }
         },
         onAngleAdjust: (deltaDeg: number) => {
-          if (this.phase === 'player_aim' && !this.isCharging) {
+          if (!this.paused && this.phase === 'player_aim' && !this.isCharging) {
             this.audio.unlockAndStartAmbience();
             this.angleAdjustQueue += deltaDeg;
           }
@@ -387,6 +410,11 @@ export class BattleScene extends Phaser.Scene {
     kb.on('keydown-ENTER', this.enterKeyHandler);
 
     this.diffKeyHandler = (ev: KeyboardEvent) => {
+      if (!ev.repeat && this.screen === 'playing' && (ev.key === 'Escape' || ev.key === 'p' || ev.key === 'P')) {
+        this.togglePause();
+        return;
+      }
+      if (this.paused) return;
       if (this.screen === 'title') {
         if (ev.key === '1') this.setDifficulty('recruit');
         else if (ev.key === '2') this.setDifficulty('veteran');
@@ -400,7 +428,9 @@ export class BattleScene extends Phaser.Scene {
     };
     kb.on('keydown', this.diffKeyHandler);
 
-    this.input.on('pointerdown', () => {
+    this.input.on('pointerdown', (_pointer: Phaser.Input.Pointer, currentlyOver: Phaser.GameObjects.GameObject[]) => {
+      if (this.paused) return;
+      if (currentlyOver && currentlyOver.length > 0) return;
       if (this.screen === 'playing' && this.phase === 'player_projectile') {
         this.splitClickQueued = true;
       }
@@ -452,7 +482,7 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private selectPlayerWeapon(weapon: ShellType): void {
-    if (this.phase !== 'player_aim' || this.isCharging) return;
+    if (this.paused || this.phase !== 'player_aim' || this.isCharging) return;
     if (this.selectedWeapon === weapon) return;
     this.selectedWeapon = weapon;
     this.hud.setWeapon(weapon, false);
@@ -1187,6 +1217,8 @@ export class BattleScene extends Phaser.Scene {
   }
 
   public restartMatch(variantOverride?: MapVariantId): void {
+    this.setPaused(false);
+    this.tweens.killAll();
     this.roundSeed += 1 + Math.floor(Math.random() * 97);
     this.currentVariant = variantOverride ?? this.pickRandomVariant(this.currentVariant);
     this.audio.stopEngine();
@@ -1196,6 +1228,21 @@ export class BattleScene extends Phaser.Scene {
     this.init();
     this.setupBattlefield();
     this.startGame();
+  }
+
+  public returnToMenu(): void {
+    this.setPaused(false);
+    this.tweens.killAll();
+    this.roundSeed += 1 + Math.floor(Math.random() * 97);
+    this.currentVariant = this.pickRandomVariant(this.currentVariant);
+    this.audio.stopEngine();
+
+    this.clearDynamicObjects();
+
+    this.init();
+    this.setupBattlefield();
+    setTouchControls(false);
+    this.syncHud();
   }
 
   private getWindState(): WindState {
@@ -1237,6 +1284,7 @@ export class BattleScene extends Phaser.Scene {
   }
 
   public stepSimulation(dt: number, nowMs = performance.now()): void {
+    if (this.paused) return;
     // 1. Update segmented central pillar, collapsible props (supports/containers/armored blocks), tanks, and barrels
     this.updateBarrierPhysics(dt);
     this.updateCollapsiblePropsPhysics(dt);
@@ -4109,6 +4157,8 @@ export class BattleScene extends Phaser.Scene {
       this.selectedWeapon,
       this.aiSelectedWeapon,
       showSplitHint,
+      this.paused,
+      this.audio.isBgmMuted(),
     );
   }
 
@@ -4117,6 +4167,10 @@ export class BattleScene extends Phaser.Scene {
     return {
       screen: this.screen,
       phase: this.phase,
+      paused: this.paused,
+      bgmMuted: this.audio.isBgmMuted(),
+      bgmVolume: this.audio.getBgmVolume(),
+      bgmEffectiveVolume: this.audio.getEffectiveBgmVolume(),
       difficulty: this.difficulty,
       mapVariant: this.terrain.getMapVariant(),
       mapName: this.terrain.getMapName(),
@@ -4208,8 +4262,37 @@ export class BattleScene extends Phaser.Scene {
     };
   }
 
+  public togglePause(): void {
+    if (this.screen !== 'playing') return;
+    this.audio.unlockAndStartAmbience();
+    this.setPaused(!this.paused);
+    this.audio.playSfx('turret_click', 0.4, this.paused ? 0.85 : 1.05);
+  }
+
   public setPaused(p: boolean): void {
     this.paused = p;
+    if (p) {
+      this.audio.setEngineMoving(false);
+      this.pointerFiring = false;
+      this.isCharging = false;
+      this.chargePower01 = 0;
+      this.angleAdjustQueue = 0;
+      this.splitClickQueued = false;
+      this.tweens.pauseAll();
+      this.anims.pauseAll();
+      if (this.screen === 'playing') {
+        setTouchControls(false);
+      }
+    } else {
+      this.tweens.resumeAll();
+      this.anims.resumeAll();
+      if (this.screen === 'playing') {
+        setTouchControls(true);
+      }
+    }
+    if (this.hud) {
+      this.syncHud();
+    }
   }
 
   public setTestParams(

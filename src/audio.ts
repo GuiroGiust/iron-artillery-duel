@@ -1,11 +1,23 @@
 import Phaser from 'phaser';
 
+const BGM_PREVIOUS_FULL_VOLUME = 0.34;
+const BGM_DEFAULT_VOLUME_SCALE = 0.5;
+
+type ControllableSound = Phaser.Sound.BaseSound & {
+  mute?: boolean;
+  volume?: number;
+  setMute?: (value: boolean) => unknown;
+  setVolume?: (value: number) => unknown;
+};
+
 export class AudioController {
   private scene: Phaser.Scene;
   private muted = false;
+  private bgmMuted = false;
+  private bgmVolumeScale = BGM_DEFAULT_VOLUME_SCALE;
   private unlocked = false;
 
-  private ambience?: Phaser.Sound.BaseSound;
+  private ambience?: ControllableSound;
   private engineSound?: Phaser.Sound.BaseSound;
   private lastClickTime = 0;
 
@@ -22,6 +34,8 @@ export class AudioController {
     this.scene.sound.mute = muted;
     if (muted) {
       this.stopEngine();
+    } else {
+      this.syncAmbienceState();
     }
   }
 
@@ -30,10 +44,51 @@ export class AudioController {
     return this.muted;
   }
 
+  public isBgmMuted(): boolean {
+    return this.bgmMuted;
+  }
+
+  public getBgmVolume(): number {
+    return this.bgmVolumeScale;
+  }
+
+  public getEffectiveBgmVolume(): number {
+    return Number((BGM_PREVIOUS_FULL_VOLUME * this.bgmVolumeScale).toFixed(4));
+  }
+
+  public setBgmMuted(muted: boolean): void {
+    this.bgmMuted = muted;
+    this.syncAmbienceState();
+  }
+
+  public toggleBgmMute(): boolean {
+    this.setBgmMuted(!this.bgmMuted);
+    return this.bgmMuted;
+  }
+
+  private syncAmbienceState(): void {
+    if (!this.ambience) return;
+    const targetVol = this.getEffectiveBgmVolume();
+    if (typeof this.ambience.setVolume === 'function') {
+      this.ambience.setVolume(targetVol);
+    } else if ('volume' in this.ambience) {
+      this.ambience.volume = targetVol;
+    }
+    if (typeof this.ambience.setMute === 'function') {
+      this.ambience.setMute(this.bgmMuted);
+    } else if ('mute' in this.ambience) {
+      this.ambience.mute = this.bgmMuted;
+    }
+  }
+
   public unlockAndStartAmbience(): void {
+    const vol = this.getEffectiveBgmVolume();
     if (this.unlocked) {
-      if (this.ambience && !this.ambience.isPlaying && !this.muted) {
-        this.ambience.play({ loop: true, volume: 0.34 });
+      if (this.ambience) {
+        if (!this.ambience.isPlaying && !this.muted) {
+          this.ambience.play({ loop: true, volume: vol });
+        }
+        this.syncAmbienceState();
       }
       return;
     }
@@ -50,11 +105,12 @@ export class AudioController {
 
     if (this.scene.cache.audio.exists('ambience')) {
       if (!this.ambience) {
-        this.ambience = this.scene.sound.add('ambience', { loop: true, volume: 0.34 });
+        this.ambience = this.scene.sound.add('ambience', { loop: true, volume: vol }) as ControllableSound;
       }
       if (!this.ambience.isPlaying) {
-        this.ambience.play({ loop: true, volume: 0.34 });
+        this.ambience.play({ loop: true, volume: vol });
       }
+      this.syncAmbienceState();
     }
   }
 

@@ -153,6 +153,10 @@ export interface WindState {
 export interface GameDebugState {
   screen: ScreenState;
   phase: TurnPhase;
+  paused: boolean;
+  bgmMuted: boolean;
+  bgmVolume: number;
+  bgmEffectiveVolume: number;
   difficulty: AiDifficulty;
   mapVariant: MapVariantId;
   mapName: string;

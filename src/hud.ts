@@ -8,6 +8,11 @@ export interface HudCallbacks {
   onSelectDifficulty: (difficulty: AiDifficulty) => void;
   onSelectWeapon: (weapon: ShellType) => void;
   onToggleMute: () => boolean;
+  onToggleBgmMute: () => boolean;
+  onTogglePause: () => void;
+  onResumeGame: () => void;
+  onRestartMatch: () => void;
+  onMainMenu: () => void;
   onFirePointerDown: () => void;
   onFirePointerUp: () => void;
   onAngleAdjust: (deltaDeg: number) => void;
@@ -62,9 +67,17 @@ export class GameHud {
   private windArrowGfx!: Phaser.GameObjects.Graphics;
   private windSpeedText!: Phaser.GameObjects.Text;
 
+  private bgmMuteBtn!: Phaser.GameObjects.Container;
+  private bgmMuteBg!: Phaser.GameObjects.Graphics;
+  private bgmMuteLabel!: Phaser.GameObjects.Text;
+
   private muteBtn!: Phaser.GameObjects.Container;
   private muteBg!: Phaser.GameObjects.Graphics;
   private muteLabel!: Phaser.GameObjects.Text;
+
+  private pauseBtn!: Phaser.GameObjects.Container;
+  private pauseBg!: Phaser.GameObjects.Graphics;
+  private pauseLabel!: Phaser.GameObjects.Text;
 
   private controlBar!: Phaser.GameObjects.Container;
   private controlBg!: Phaser.GameObjects.Graphics;
@@ -92,6 +105,16 @@ export class GameHud {
   private flightPrompt!: Phaser.GameObjects.Container;
   private flightPromptBg!: Phaser.GameObjects.Graphics;
   private flightPromptText!: Phaser.GameObjects.Text;
+
+  private pauseBackdrop!: Phaser.GameObjects.Rectangle;
+  private pauseOverlay!: Phaser.GameObjects.Container;
+  private pauseCard!: Phaser.GameObjects.Graphics;
+  private pauseResumeBtn!: Phaser.GameObjects.Container;
+  private pauseResumeBg!: Phaser.GameObjects.Graphics;
+  private pauseRestartBtn!: Phaser.GameObjects.Container;
+  private pauseRestartBg!: Phaser.GameObjects.Graphics;
+  private pauseMenuBtn!: Phaser.GameObjects.Container;
+  private pauseMenuBg!: Phaser.GameObjects.Graphics;
 
   private titleBackdrop!: Phaser.GameObjects.Rectangle;
   private titleOverlay!: Phaser.GameObjects.Container;
@@ -130,6 +153,9 @@ export class GameHud {
   private lastEnemyActive: boolean | null = null;
   private lastBannerColor: number | null = null;
   private lastFireCharging: boolean | null = null;
+  private lastPausedState: boolean | null = null;
+  private lastBgmMutedState: boolean | null = null;
+  private lastMasterMutedState: boolean | null = null;
   private lastRenderedWindKey = '';
 
   constructor(scene: Phaser.Scene, cb: HudCallbacks, initialDifficulty: AiDifficulty = 'veteran') {
@@ -146,9 +172,13 @@ export class GameHud {
       this.enemyPlate,
       this.turnBanner,
       this.windBadge,
-      this.muteBtn,
       this.controlBar,
       this.flightPrompt,
+      this.pauseBackdrop,
+      this.pauseOverlay,
+      this.bgmMuteBtn,
+      this.muteBtn,
+      this.pauseBtn,
       this.titleBackdrop,
       this.titleOverlay,
       this.goBackdrop,
@@ -277,7 +307,28 @@ export class GameHud {
       .setOrigin(1, 0.5);
     this.windBadge.add([this.windBadgeBg, windTag, this.windArrowGfx, this.windSpeedText]);
 
-    // Mute Button
+    // BGM-Only Mute Button
+    this.bgmMuteBtn = this.scene.add.container(0, 0).setDepth(100);
+    this.bgmMuteBg = this.scene.add.graphics();
+    this.bgmMuteLabel = this.scene.add
+      .text(0, 0, 'BGM ON', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#f6d478',
+      })
+      .setOrigin(0.5, 0.5);
+    this.bgmMuteBtn.add([this.bgmMuteBg, this.bgmMuteLabel]);
+    this.bgmMuteBtn
+      .setSize(76, 32)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        const bgmMuted = this.cb.onToggleBgmMute();
+        this.syncBgmButton(bgmMuted);
+      });
+
+    // Master Mute Button (SFX & Master)
     this.muteBtn = this.scene.add.container(0, 0).setDepth(100);
     this.muteBg = this.scene.add.graphics();
     this.muteLabel = this.scene.add
@@ -292,10 +343,33 @@ export class GameHud {
     this.muteBtn
       .setSize(68, 32)
       .setInteractive({ useHandCursor: true })
-      .on('pointerdown', () => {
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
         const muted = this.cb.onToggleMute();
+        this.lastMasterMutedState = muted;
         this.muteLabel.setText(muted ? 'MUTED' : 'SFX ON');
         this.muteLabel.setColor(muted ? '#d8705e' : '#e8dccb');
+        this.drawTopHudBtn(this.muteBg, 68, 32, muted ? 0x8c4a3e : 0x6f5b4a);
+      });
+
+    // Pause Button
+    this.pauseBtn = this.scene.add.container(0, 0).setDepth(100);
+    this.pauseBg = this.scene.add.graphics();
+    this.pauseLabel = this.scene.add
+      .text(0, 0, 'PAUSE', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#e8dccb',
+      })
+      .setOrigin(0.5, 0.5);
+    this.pauseBtn.add([this.pauseBg, this.pauseLabel]);
+    this.pauseBtn
+      .setSize(72, 32)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onTogglePause();
       });
 
     // === BOTTOM-CENTER CONTROL BAR + WEAPON SELECTOR ===
@@ -344,7 +418,8 @@ export class GameHud {
       card
         .setSize(138, 42)
         .setInteractive({ useHandCursor: true })
-        .on('pointerdown', () => {
+        .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+          event?.stopPropagation?.();
           this.cb.onSelectWeapon(wId);
         });
 
@@ -416,7 +491,10 @@ export class GameHud {
     this.fireBtn
       .setSize(134, 44)
       .setInteractive({ useHandCursor: true })
-      .on('pointerdown', () => this.cb.onFirePointerDown())
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onFirePointerDown();
+      })
       .on('pointerup', () => this.cb.onFirePointerUp())
       .on('pointerout', () => this.cb.onFirePointerUp());
 
@@ -463,6 +541,121 @@ export class GameHud {
       })
       .setOrigin(0.5, 0.5);
     this.flightPrompt.add([this.flightPromptBg, this.flightPromptText]);
+
+    // === PAUSE OVERLAY ===
+    this.pauseBackdrop = this.scene.add
+      .rectangle(0, 0, 1280, 720, 0x0f0b09, 0.62)
+      .setOrigin(0, 0)
+      .setDepth(195)
+      .setVisible(false)
+      .setInteractive()
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+      });
+
+    this.pauseOverlay = this.scene.add.container(0, 0).setDepth(196).setVisible(false);
+    this.pauseCard = this.scene.add.graphics();
+    this.pauseCard.fillStyle(0x1f1713, 0.95);
+    this.pauseCard.lineStyle(3, 0xc7803c, 1);
+    this.pauseCard.fillRoundedRect(-210, -142, 420, 284, 12);
+    this.pauseCard.strokeRoundedRect(-210, -142, 420, 284, 12);
+    this.pauseCard.lineStyle(1.5, 0x6f5b4a, 0.65);
+    this.pauseCard.strokeRoundedRect(-202, -134, 404, 268, 9);
+
+    const pauseHeading = this.scene.add
+      .text(0, -96, 'PAUSED', {
+        fontFamily,
+        fontSize: '40px',
+        fontStyle: 'bold',
+        color: '#f2d084',
+      })
+      .setOrigin(0.5, 0.5)
+      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
+
+    const pauseSub = this.scene.add
+      .text(0, -56, 'BATTLE SUSPENDED  •  ESC OR P TO RESUME', {
+        fontFamily,
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#c8bba8',
+        letterSpacing: 1.4,
+      })
+      .setOrigin(0.5, 0.5);
+
+    this.pauseResumeBtn = this.scene.add.container(0, -6);
+    this.pauseResumeBg = this.scene.add.graphics();
+    this.drawPrimaryBtn(this.pauseResumeBg, 224, 48, false);
+    const resumeTxt = this.scene.add
+      .text(0, 0, 'RESUME', {
+        fontFamily,
+        fontSize: '19px',
+        fontStyle: 'bold',
+        color: '#1b120c',
+      })
+      .setOrigin(0.5, 0.5);
+    this.pauseResumeBtn.add([this.pauseResumeBg, resumeTxt]);
+    this.pauseResumeBtn
+      .setSize(224, 48)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerover', () => this.drawPrimaryBtn(this.pauseResumeBg, 224, 48, true))
+      .on('pointerout', () => this.drawPrimaryBtn(this.pauseResumeBg, 224, 48, false))
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onResumeGame();
+      });
+
+    this.pauseRestartBtn = this.scene.add.container(0, 52);
+    this.pauseRestartBg = this.scene.add.graphics();
+    this.drawSecondaryBtn(this.pauseRestartBg, 224, 40, false);
+    const restartTxt = this.scene.add
+      .text(0, 0, 'RESTART MATCH', {
+        fontFamily,
+        fontSize: '15px',
+        fontStyle: 'bold',
+        color: '#f2e6d4',
+      })
+      .setOrigin(0.5, 0.5);
+    this.pauseRestartBtn.add([this.pauseRestartBg, restartTxt]);
+    this.pauseRestartBtn
+      .setSize(224, 40)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerover', () => this.drawSecondaryBtn(this.pauseRestartBg, 224, 40, true))
+      .on('pointerout', () => this.drawSecondaryBtn(this.pauseRestartBg, 224, 40, false))
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onRestartMatch();
+      });
+
+    this.pauseMenuBtn = this.scene.add.container(0, 102);
+    this.pauseMenuBg = this.scene.add.graphics();
+    this.drawSecondaryBtn(this.pauseMenuBg, 224, 40, false);
+    const menuTxt = this.scene.add
+      .text(0, 0, 'MAIN MENU', {
+        fontFamily,
+        fontSize: '15px',
+        fontStyle: 'bold',
+        color: '#d8cbb8',
+      })
+      .setOrigin(0.5, 0.5);
+    this.pauseMenuBtn.add([this.pauseMenuBg, menuTxt]);
+    this.pauseMenuBtn
+      .setSize(224, 40)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerover', () => this.drawSecondaryBtn(this.pauseMenuBg, 224, 40, true))
+      .on('pointerout', () => this.drawSecondaryBtn(this.pauseMenuBg, 224, 40, false))
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onMainMenu();
+      });
+
+    this.pauseOverlay.add([
+      this.pauseCard,
+      pauseHeading,
+      pauseSub,
+      this.pauseResumeBtn,
+      this.pauseRestartBtn,
+      this.pauseMenuBtn,
+    ]);
 
     // === TITLE OVERLAY ===
     this.titleBackdrop = this.scene.add.rectangle(0, 0, 1280, 720, 0x110c09, 0.45).setOrigin(0, 0).setDepth(199);
@@ -532,7 +725,8 @@ export class GameHud {
       container
         .setSize(156, 48)
         .setInteractive({ useHandCursor: true })
-        .on('pointerdown', () => {
+        .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+          event?.stopPropagation?.();
           this.setDifficulty(diff);
           this.cb.onSelectDifficulty(diff);
         });
@@ -574,7 +768,10 @@ export class GameHud {
       .setInteractive({ useHandCursor: true })
       .on('pointerover', () => this.drawPrimaryBtn(this.startBtnBg, 224, 50, true))
       .on('pointerout', () => this.drawPrimaryBtn(this.startBtnBg, 224, 50, false))
-      .on('pointerdown', () => this.cb.onStartGame());
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onStartGame();
+      });
 
     this.titleOverlay.add([
       this.titleCard,
@@ -645,7 +842,10 @@ export class GameHud {
       .setInteractive({ useHandCursor: true })
       .on('pointerover', () => this.drawPrimaryBtn(this.playAgainBg, 220, 52, true))
       .on('pointerout', () => this.drawPrimaryBtn(this.playAgainBg, 220, 52, false))
-      .on('pointerdown', () => this.cb.onPlayAgain());
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        this.cb.onPlayAgain();
+      });
 
     this.gameOverOverlay.add([
       this.goCard,
@@ -659,7 +859,9 @@ export class GameHud {
     this.enemyPlate.setScrollFactor(0, 0, true);
     this.turnBanner.setScrollFactor(0, 0, true);
     this.windBadge.setScrollFactor(0, 0, true);
+    this.bgmMuteBtn.setScrollFactor(0, 0, true);
     this.muteBtn.setScrollFactor(0, 0, true);
+    this.pauseBtn.setScrollFactor(0, 0, true);
     this.controlBar.setScrollFactor(0, 0, true);
     this.weaponBar.setScrollFactor(0, 0, true);
     for (const wId of WEAPON_ORDER) {
@@ -669,6 +871,11 @@ export class GameHud {
     this.anglePlusBtn.setScrollFactor(0, 0, true);
     this.fireBtn.setScrollFactor(0, 0, true);
     this.flightPrompt.setScrollFactor(0, 0, true);
+    this.pauseBackdrop.setScrollFactor(0, 0);
+    this.pauseOverlay.setScrollFactor(0, 0, true);
+    this.pauseResumeBtn.setScrollFactor(0, 0, true);
+    this.pauseRestartBtn.setScrollFactor(0, 0, true);
+    this.pauseMenuBtn.setScrollFactor(0, 0, true);
     this.titleBackdrop.setScrollFactor(0, 0);
     this.titleOverlay.setScrollFactor(0, 0, true);
     for (const d of diffs) {
@@ -756,8 +963,37 @@ export class GameHud {
       })
       .setOrigin(0.5, 0.5);
     c.add([bg, txt]);
-    c.setSize(28, 28).setInteractive({ useHandCursor: true }).on('pointerdown', onClick);
+    c.setSize(28, 28)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
+        event?.stopPropagation?.();
+        onClick();
+      });
     return c;
+  }
+
+  private drawTopHudBtn(g: Phaser.GameObjects.Graphics, w: number, h: number, borderColor: number, fillColor = 0x211a16): void {
+    g.clear();
+    g.fillStyle(fillColor, 0.9);
+    g.lineStyle(2, borderColor, 1);
+    g.fillRoundedRect(-w / 2, -h / 2, w, h, 6);
+    g.strokeRoundedRect(-w / 2, -h / 2, w, h, 6);
+  }
+
+  private syncBgmButton(bgmMuted: boolean): void {
+    if (this.lastBgmMutedState === bgmMuted) return;
+    this.lastBgmMutedState = bgmMuted;
+    this.bgmMuteLabel.setText(bgmMuted ? 'BGM OFF' : 'BGM ON');
+    this.bgmMuteLabel.setColor(bgmMuted ? '#d8705e' : '#f6d478');
+    this.drawTopHudBtn(this.bgmMuteBg, 76, 32, bgmMuted ? 0x8c4a3e : 0x8a6d4b);
+  }
+
+  private syncPauseButton(paused: boolean): void {
+    if (this.lastPausedState === paused) return;
+    this.lastPausedState = paused;
+    this.pauseLabel.setText(paused ? 'RESUME' : 'PAUSE');
+    this.pauseLabel.setColor(paused ? '#f6d478' : '#e8dccb');
+    this.drawTopHudBtn(this.pauseBg, 72, 32, paused ? 0xe09f3e : 0x6f5b4a, paused ? 0x2b2018 : 0x211a16);
   }
 
   private drawPrimaryBtn(g: Phaser.GameObjects.Graphics, w: number, h: number, hover: boolean): void {
@@ -768,6 +1004,14 @@ export class GameHud {
     g.strokeRoundedRect(-w / 2, -h / 2, w, h, 8);
     g.lineStyle(2, hover ? 0xffe4a0 : 0xf4c472, 0.7);
     g.strokeRoundedRect(-w / 2 + 3, -h / 2 + 3, w - 6, h - 6, 6);
+  }
+
+  private drawSecondaryBtn(g: Phaser.GameObjects.Graphics, w: number, h: number, hover: boolean): void {
+    g.clear();
+    g.fillStyle(hover ? 0x3a2e25 : 0x2a211b, 0.96);
+    g.lineStyle(2, hover ? 0xe09f3e : 0x7c6450, 1);
+    g.fillRoundedRect(-w / 2, -h / 2, w, h, 7);
+    g.strokeRoundedRect(-w / 2, -h / 2, w, h, 7);
   }
 
   private drawFireBtn(charging: boolean): void {
@@ -883,33 +1127,62 @@ export class GameHud {
     const pad = Math.max(12, Math.min(20, Math.round(viewW * 0.018)));
     const compact = viewW < 900 || viewH < 480;
 
+    const playerScale = viewW < 420 ? 0.66 : viewW < 640 ? 0.74 : compact ? 0.82 : 1;
     this.playerPlate.setPosition(pad, pad);
-    this.playerPlate.setScale(compact ? 0.82 : 1);
+    this.playerPlate.setScale(playerScale);
 
     const plateW = 216;
+    const bgmW = 76;
     const muteW = 68;
-    const scaleE = compact ? 0.82 : 1;
-    this.muteBtn.setPosition(viewW - pad - muteW / 2, pad + 18);
-    this.muteBg.clear();
-    this.muteBg.fillStyle(0x211a16, 0.88);
-    this.muteBg.lineStyle(2, 0x6f5b4a, 1);
-    this.muteBg.fillRoundedRect(-muteW / 2, -16, muteW, 32, 6);
-    this.muteBg.strokeRoundedRect(-muteW / 2, -16, muteW, 32, 6);
+    const pauseW = 72;
+    const btnGap = 6;
+    const clusterW = bgmW + btnGap + muteW + btnGap + pauseW;
 
+    const btnScale = viewW < 420 ? 0.76 : viewW < 640 ? 0.84 : viewW < 760 ? 0.82 : compact ? 0.9 : 1;
+    const btnY = pad + Math.round(16 * btnScale);
+
+    this.pauseBtn.setScale(btnScale).setPosition(viewW - pad - (pauseW * 0.5) * btnScale, btnY);
+    this.muteBtn.setScale(btnScale).setPosition(viewW - pad - (pauseW + btnGap + muteW * 0.5) * btnScale, btnY);
+    this.bgmMuteBtn
+      .setScale(btnScale)
+      .setPosition(viewW - pad - (pauseW + btnGap + muteW + btnGap + bgmW * 0.5) * btnScale, btnY);
+
+    if (this.lastBgmMutedState === null) {
+      this.syncBgmButton(false);
+    }
+    if (this.lastPausedState === null) {
+      this.syncPauseButton(false);
+    }
+    if (this.lastMasterMutedState === null) {
+      this.lastMasterMutedState = false;
+      this.drawTopHudBtn(this.muteBg, muteW, 32, 0x6f5b4a);
+    }
+
+    const scaleE = viewW < 420 ? 0.66 : viewW < 640 ? 0.74 : compact ? 0.82 : 1;
     if (viewW < 640) {
-      this.enemyPlate.setPosition(viewW - pad - plateW * scaleE, pad + 42);
-      this.turnBanner.setPosition(viewW * 0.5, pad + 96);
-      this.turnBanner.setScale(0.86);
-      this.windBadge.setPosition(viewW * 0.5, pad + 140);
-      this.windBadge.setScale(0.86);
-    } else {
-      this.enemyPlate.setPosition(viewW - pad - muteW - 10 - plateW * scaleE, pad);
-      const bannerScale = compact ? 0.82 : 1;
-      const bannerY = pad + (compact ? 25 : 29);
+      const btnRowBottom = pad + Math.round(32 * btnScale);
+      this.enemyPlate.setPosition(viewW - pad - plateW * scaleE, btnRowBottom + 6);
+      const bannerY = btnRowBottom + Math.round(54 * scaleE) + 34;
+      this.turnBanner.setPosition(viewW * 0.5, bannerY);
+      this.turnBanner.setScale(0.84);
+      this.windBadge.setPosition(viewW * 0.5, bannerY + 42);
+      this.windBadge.setScale(0.84);
+    } else if (viewW < 1200) {
+      const btnRowBottom = pad + Math.round(32 * btnScale);
+      this.enemyPlate.setPosition(viewW - pad - plateW * scaleE, btnRowBottom + 8);
+      const bannerScale = compact ? 0.82 : 0.92;
+      const bannerY = pad + Math.round(29 * bannerScale);
       this.turnBanner.setPosition(viewW * 0.5, bannerY);
       this.turnBanner.setScale(bannerScale);
-      this.windBadge.setPosition(viewW * 0.5, bannerY + (compact ? 42 : 50));
+      this.windBadge.setPosition(viewW * 0.5, bannerY + Math.round(48 * bannerScale));
       this.windBadge.setScale(bannerScale);
+    } else {
+      this.enemyPlate.setPosition(viewW - pad - clusterW * btnScale - 10 - plateW * scaleE, pad);
+      const bannerY = pad + 29;
+      this.turnBanner.setPosition(viewW * 0.5, bannerY);
+      this.turnBanner.setScale(1);
+      this.windBadge.setPosition(viewW * 0.5, bannerY + 50);
+      this.windBadge.setScale(1);
     }
     this.enemyPlate.setScale(scaleE);
 
@@ -920,10 +1193,12 @@ export class GameHud {
     this.flightPrompt.setScale(barScale);
     this.flightPrompt.setPosition(viewW * 0.5, viewH - Math.round(34 * barScale) - 10);
 
+    this.pauseBackdrop.setSize(viewW, viewH);
     this.titleBackdrop.setSize(viewW, viewH);
     this.goBackdrop.setSize(viewW, viewH);
 
     const modalScale = Phaser.Math.Clamp(Math.min(viewW / 680, viewH / 420), 0.58, 1);
+    this.pauseOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
     this.titleOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
     this.gameOverOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
   }
@@ -948,6 +1223,8 @@ export class GameHud {
     selectedWeapon: ShellType,
     aiWeapon: ShellType,
     showSplitHint: boolean,
+    paused: boolean,
+    bgmMuted: boolean,
   ): void {
     if (this.selectedDifficulty !== difficulty) {
       this.setDifficulty(difficulty);
@@ -956,17 +1233,26 @@ export class GameHud {
     const showTitle = screen === 'title';
     const showGo = screen === 'gameover';
     const showPlay = screen !== 'title';
+    const showPaused = screen === 'playing' && paused;
+
     this.titleBackdrop.setVisible(showTitle);
     this.titleOverlay.setVisible(showTitle);
     this.goBackdrop.setVisible(showGo);
     this.gameOverOverlay.setVisible(showGo);
+    this.pauseBackdrop.setVisible(showPaused);
+    this.pauseOverlay.setVisible(showPaused);
     this.playerPlate.setVisible(showPlay);
     this.enemyPlate.setVisible(showPlay);
     this.turnBanner.setVisible(showPlay);
     this.windBadge.setVisible(showPlay);
+    this.bgmMuteBtn.setVisible(showPlay);
     this.muteBtn.setVisible(showPlay);
-    this.controlBar.setVisible(screen === 'playing' && phase === 'player_aim');
-    this.flightPrompt.setVisible(screen === 'playing' && phase === 'player_projectile' && showSplitHint);
+    this.pauseBtn.setVisible(screen === 'playing');
+    this.controlBar.setVisible(screen === 'playing' && phase === 'player_aim' && !paused);
+    this.flightPrompt.setVisible(screen === 'playing' && phase === 'player_projectile' && showSplitHint && !paused);
+
+    this.syncBgmButton(bgmMuted);
+    this.syncPauseButton(paused);
 
     if (showGo) {
       const won = stats.winner === 'player';
