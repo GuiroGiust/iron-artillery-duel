@@ -183,6 +183,14 @@ export class DestructibleTerrain {
     return this.barrier;
   }
 
+  public getTowers(): TowerSpec[] {
+    return this.towers;
+  }
+
+  public getTunnels(): TunnelSpec[] {
+    return this.tunnels;
+  }
+
   private generateLayout(seedOffset: number, variant: MapVariantId): void {
     this.towers = [];
     this.armoredBlocks = [];

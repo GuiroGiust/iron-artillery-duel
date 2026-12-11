@@ -16,6 +16,7 @@ export interface HudCallbacks {
   onStartGame: () => void;
   onPlayAgain: () => void;
   onSelectMode: (mode: GameMode) => void;
+  onSelectNightMode: (nightMode: boolean) => void;
   onSelectDifficulty: (difficulty: AiDifficulty) => void;
   onConfirmHandoff: () => void;
   onSelectWeapon: (weapon: ShellType) => void;
@@ -150,6 +151,8 @@ export class GameHud {
   private titleBackdrop!: HTMLElement;
   private titleSubEl!: HTMLElement;
   private modeButtons!: Record<GameMode, HTMLButtonElement>;
+  private dayModeBtn!: HTMLButtonElement;
+  private nightModeBtn!: HTMLButtonElement;
   private diffSectionEl!: HTMLElement;
   private diffButtons!: Record<AiDifficulty, HTMLButtonElement>;
   private diffDescEl!: HTMLElement;
@@ -176,6 +179,7 @@ export class GameHud {
 
   // State caches to avoid redundant DOM writes
   private selectedMode: GameMode = '1p';
+  private selectedNightMode = false;
   private selectedDifficulty: AiDifficulty = 'veteran';
   private selectedWeapon: ShellType = 'he';
   private lastShotPower: number | null = null;
@@ -221,11 +225,13 @@ export class GameHud {
     cb: HudCallbacks,
     initialDifficulty: AiDifficulty = 'veteran',
     initialMode: GameMode = '1p',
+    initialNightMode = false,
   ) {
     this.scene = scene;
     this.cb = cb;
     this.selectedDifficulty = initialDifficulty;
     this.selectedMode = initialMode;
+    this.selectedNightMode = initialNightMode;
 
     const existingRoot = document.getElementById('hud-root');
     if (existingRoot) {
@@ -696,6 +702,34 @@ export class GameHud {
     }
     titleCard.appendChild(modeGrid);
 
+    const lightingGrid = this.el('div', 'lighting-grid');
+    this.dayModeBtn = this.el('button', 'choice-btn');
+    this.dayModeBtn.type = 'button';
+    this.dayModeBtn.append(
+      this.el('span', 'choice-title', 'DAY BATTLE'),
+      this.el('span', 'choice-sub', 'FULL VISIBILITY'),
+    );
+    this.dayModeBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      this.setNightMode(false);
+      this.cb.onSelectNightMode(false);
+    });
+
+    this.nightModeBtn = this.el('button', 'choice-btn');
+    this.nightModeBtn.type = 'button';
+    this.nightModeBtn.append(
+      this.el('span', 'choice-title', 'NIGHT BATTLE'),
+      this.el('span', 'choice-sub', 'DARKNESS & SPOTLIGHTS'),
+    );
+    this.nightModeBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      this.setNightMode(true);
+      this.cb.onSelectNightMode(true);
+    });
+
+    lightingGrid.append(this.dayModeBtn, this.nightModeBtn);
+    titleCard.appendChild(lightingGrid);
+
     this.diffSectionEl = this.el('div');
     this.diffSectionEl.appendChild(this.el('div', 'modal-section-label', 'SELECT AI OPPONENT DIFFICULTY'));
     const diffGrid = this.el('div', 'diff-grid');
@@ -903,6 +937,7 @@ export class GameHud {
     );
 
     this.refreshModeButtons();
+    this.refreshNightButtons();
     this.refreshDifficultyButtons();
     this.refreshWeaponCards(false);
     this.syncBgmButton(false);
@@ -914,6 +949,21 @@ export class GameHud {
     this.selectedMode = mode;
     this.refreshModeButtons();
     this.syncPlateTitles();
+  }
+
+  public setNightMode(nightMode: boolean): void {
+    this.selectedNightMode = nightMode;
+    this.refreshNightButtons();
+  }
+
+  private refreshNightButtons(): void {
+    if (!this.dayModeBtn || !this.nightModeBtn) return;
+    const isNight = this.selectedNightMode;
+    this.dayModeBtn.classList.toggle('selected', !isNight);
+    this.dayModeBtn.style.background = !isNight ? '#e09f3e' : 'rgba(42, 33, 27, 0.92)';
+    this.nightModeBtn.classList.toggle('night-selected', isNight);
+    this.nightModeBtn.classList.remove('selected');
+    this.nightModeBtn.style.background = isNight ? '' : 'rgba(42, 33, 27, 0.92)';
   }
 
   public setDifficulty(difficulty: AiDifficulty): void {
@@ -1179,9 +1229,13 @@ export class GameHud {
     bgmVolume: number,
     sfxVolume: number,
     peekState: { visible: boolean; side: 'left' | 'right'; active: boolean },
+    nightMode: boolean,
   ): void {
     if (this.selectedMode !== gameMode) {
       this.setMode(gameMode);
+    }
+    if (this.selectedNightMode !== nightMode) {
+      this.setNightMode(nightMode);
     }
     if (this.selectedDifficulty !== difficulty) {
       this.setDifficulty(difficulty);
@@ -1276,6 +1330,7 @@ export class GameHud {
     }
 
     if (showGo) {
+      const battleTimeTag = stats.nightMode ? '   •   Night Battle' : '';
       if (stats.mode === '2p') {
         const p1Won = stats.winner === 'player';
         this.goTitleEl.textContent = p1Won ? 'PLAYER 1 VICTORY' : 'PLAYER 2 VICTORY';
@@ -1285,7 +1340,7 @@ export class GameHud {
           : 'PLAYER 1 TANK SHATTERED INTO SCRAP';
         this.goSubtitleEl.style.color = p1Won ? '#8fc2f5' : '#ff9685';
         this.goStatsEl.textContent =
-          `Mode: 2P Local   •   Turns: ${stats.turns}\n` +
+          `Mode: 2P Local${battleTimeTag}   •   Turns: ${stats.turns}\n` +
           `P1: ${stats.playerShots} Shots, ${Math.round(stats.playerDamageDealt)} Dmg   •   P2: ${stats.p2Shots} Shots, ${Math.round(stats.p2DamageDealt)} Dmg`;
       } else {
         const won = stats.winner === 'player';
@@ -1297,7 +1352,7 @@ export class GameHud {
           : `DEFEATED BY ${diffLabel} AI`;
         this.goSubtitleEl.style.color = '#d4c8b8';
         this.goStatsEl.textContent =
-          `Difficulty: ${diffLabel}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
+          `Difficulty: ${diffLabel}${battleTimeTag}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
           `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`;
       }
       return;
@@ -1360,7 +1415,7 @@ export class GameHud {
 
     const activeShell =
       phase === 'ai_turn' || phase === 'ai_projectile' ? WEAPONS[aiWeapon].shortTag : WEAPONS[selectedWeapon].shortTag;
-    const turnSubStr = `TURN ${turnNumber} • ${activeShell}`;
+    const turnSubStr = nightMode ? `TURN ${turnNumber} • ${activeShell} • NIGHT` : `TURN ${turnNumber} • ${activeShell}`;
     if (this.lastTurnSubStr !== turnSubStr) {
       this.lastTurnSubStr = turnSubStr;
       this.turnSubEl.textContent = turnSubStr;

@@ -145,6 +145,7 @@ export interface ProjectileState {
 
 export interface MatchStats {
   mode: GameMode;
+  nightMode: boolean;
   turns: number;
   playerShots: number;
   playerDirectHits: number;
@@ -154,6 +155,31 @@ export interface MatchStats {
   p2DamageDealt: number;
   winner: 'player' | 'enemy' | null;
   difficulty: AiDifficulty;
+}
+
+export type ScenarioLightStatus = 'active' | 'flickering' | 'destroyed';
+
+export interface ScenarioLightDebug {
+  id: number;
+  kind: 'tower' | 'tunnel';
+  x: number;
+  y: number;
+  status: ScenarioLightStatus;
+}
+
+export interface NightLightingDebugState {
+  enabled: boolean;
+  ambientDarkness: number;
+  acidRainDarker: boolean;
+  totalLightsCount: number;
+  activeLightsCount: number;
+  flickeringLightsCount: number;
+  destroyedLightsCount: number;
+  shellLightsCount: number;
+  explosionLightsCount: number;
+  povLightActive: boolean;
+  povLightOwner: 'player' | 'enemy' | 'both' | 'none';
+  lights: ScenarioLightDebug[];
 }
 
 export interface WindState {
@@ -188,6 +214,8 @@ export interface AcidRainAudioState {
 export interface GameDebugState {
   screen: ScreenState;
   gameMode: GameMode;
+  nightMode: boolean;
+  lighting: NightLightingDebugState;
   activePlayer: 'player' | 'enemy';
   handoffPending: boolean;
   phase: TurnPhase;
@@ -298,6 +326,7 @@ export interface GameHandle {
   setTestParams?(
     params: Partial<{
       gameMode: GameMode;
+      nightMode: boolean;
       playerHp: number;
       enemyHp: number;
       difficulty: AiDifficulty;

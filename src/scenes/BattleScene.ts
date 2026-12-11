@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { AudioController } from '../audio';
 import { GameHud } from '../hud';
+import { NightLightingSystem } from '../lighting';
 import { loadAudioSettings, loadSavedStats, saveAudioSettings, saveStats, setTouchControls } from '../platform';
 import {
   BEDROCK_Y,
@@ -139,11 +140,13 @@ export class BattleScene extends Phaser.Scene {
   private audio!: AudioController;
   private audioSettingsTouched = false;
   private terrain!: DestructibleTerrain;
+  private lighting!: NightLightingSystem;
   private hud!: GameHud;
 
   private screen: ScreenState = 'title';
   private phase: TurnPhase = 'title';
   private gameMode: GameMode = '1p';
+  private nightMode = false;
   private activePlayer: 'player' | 'enemy' = 'player';
   private difficulty: AiDifficulty = 'veteran';
   private selectedWeapon: ShellType = 'he';
@@ -255,6 +258,7 @@ export class BattleScene extends Phaser.Scene {
 
   private stats: MatchStats = {
     mode: '1p',
+    nightMode: false,
     turns: 1,
     playerShots: 0,
     playerDirectHits: 0,
@@ -370,6 +374,7 @@ export class BattleScene extends Phaser.Scene {
     this.lastImpactY = 580;
     this.stats = {
       mode: this.gameMode,
+      nightMode: this.nightMode,
       turns: 1,
       playerShots: 0,
       playerDirectHits: 0,
@@ -442,6 +447,7 @@ export class BattleScene extends Phaser.Scene {
 
     this.audio = new AudioController(this);
     this.terrain = new DestructibleTerrain(this);
+    this.lighting = new NightLightingSystem(this);
 
     // Background layers
     this.bgSkyRect = this.add
@@ -478,7 +484,7 @@ export class BattleScene extends Phaser.Scene {
       .setScrollFactor(0)
       .setDepth(85);
 
-    this.acidRainGfx = this.add.graphics().setDepth(42);
+    this.acidRainGfx = this.add.graphics().setDepth(this.nightMode ? 53.5 : 42);
     this.acidExposureBadgeBg = this.add.graphics();
     const badgeDpr = Math.min(window.devicePixelRatio || 1, 2) * 1.5;
     this.acidExposureBadgeText = this.add
@@ -493,10 +499,10 @@ export class BattleScene extends Phaser.Scene {
       .setShadow(0, 1, 'rgba(0,0,0,0.9)', 2);
     this.acidExposureBadge = this.add
       .container(0, 0, [this.acidExposureBadgeBg, this.acidExposureBadgeText])
-      .setDepth(46)
+      .setDepth(58)
       .setVisible(false);
-    this.trajectoryGfx = this.add.graphics().setDepth(38);
-    this.chargeRing = this.add.image(0, 0, 'spark-dot').setDepth(37).setVisible(false);
+    this.trajectoryGfx = this.add.graphics().setDepth(56);
+    this.chargeRing = this.add.image(0, 0, 'spark-dot').setDepth(55).setVisible(false);
 
     // Setup match battlefield (visible behind Title overlay)
     this.setupBattlefield();
@@ -508,6 +514,7 @@ export class BattleScene extends Phaser.Scene {
         onStartGame: () => this.startGame(),
         onPlayAgain: () => this.restartMatch(),
         onSelectMode: (mode) => this.setMode(mode),
+        onSelectNightMode: (nightMode) => this.setNightMode(nightMode),
         onSelectDifficulty: (diff) => {
           this.difficulty = diff;
           this.stats.difficulty = diff;
@@ -642,6 +649,7 @@ export class BattleScene extends Phaser.Scene {
       },
       this.difficulty,
       this.gameMode,
+      this.nightMode,
     );
     this.hud.setMapName(this.terrain.getMapName());
 
@@ -696,6 +704,10 @@ export class BattleScene extends Phaser.Scene {
         return;
       }
       if (this.screen === 'title') {
+        if (!ev.repeat && (ev.key === 'n' || ev.key === 'N')) {
+          this.setNightMode(!this.nightMode);
+          return;
+        }
         if (this.gameMode === '1p') {
           if (ev.key === '1') this.setDifficulty('recruit');
           else if (ev.key === '2') this.setDifficulty('veteran');
@@ -744,6 +756,7 @@ export class BattleScene extends Phaser.Scene {
       if (this.diffKeyHandler && this.input.keyboard) {
         this.input.keyboard.off('keydown', this.diffKeyHandler);
       }
+      this.lighting?.destroy();
       this.hud?.destroy();
       setTouchControls(false);
       this.audio.destroy();
@@ -795,6 +808,41 @@ export class BattleScene extends Phaser.Scene {
     }
     this.audio.unlockAndStartAmbience();
     this.audio.playSfx('turret_click', 0.4, mode === '2p' ? 1.08 : 0.96);
+  }
+
+  private setNightMode(nightMode: boolean): void {
+    this.nightMode = nightMode;
+    this.stats.nightMode = nightMode;
+    this.lighting?.setEnabled(nightMode);
+    this.applyNightBackdropPalette();
+    if (this.acidRainGfx) {
+      this.acidRainGfx.setDepth(nightMode ? 53.5 : 42);
+    }
+    if (this.hud) {
+      this.hud.setNightMode(nightMode);
+    }
+    this.audio.unlockAndStartAmbience();
+    this.audio.playSfx('turret_click', 0.4, nightMode ? 0.84 : 1.12);
+  }
+
+  private applyNightBackdropPalette(): void {
+    if (!this.bgSkyRect) return;
+    if (this.nightMode) {
+      this.bgSkyRect.setFillStyle(0x0a101e, 1);
+      for (const img of this.bgFar) img.setTint(0x2d3a58);
+      for (const img of this.bgMid) img.setTint(0x242e44);
+      this.bgHaze?.setAlpha(0.18);
+    } else {
+      this.bgSkyRect.setFillStyle(0x726c5f, 1);
+      for (const img of this.bgFar) img.clearTint();
+      for (const img of this.bgMid) img.clearTint();
+      this.bgHaze?.setAlpha(1);
+    }
+  }
+
+  private spawnLightFailureSparks(x: number, y: number, _kind: 'tower' | 'tunnel'): void {
+    this.spawnBurstParticles(x, y + 4, 8, (Math.random() - 0.5) * 40, 45, true);
+    this.audio?.playSfx('ricochet', 0.22, 1.55 + Math.random() * 0.3);
   }
 
   private setDifficulty(diff: AiDifficulty): void {
@@ -1355,6 +1403,14 @@ export class BattleScene extends Phaser.Scene {
     const built = this.terrain.build(this.roundSeed, this.currentVariant);
     this.w(built.tunnelBg);
     this.w(built.terrainSprite);
+
+    this.lighting?.buildScenarioLights(
+      this.terrain.getTowers(),
+      this.terrain.getTunnels(),
+      this.terrain,
+    );
+    this.lighting?.setEnabled(this.nightMode);
+    this.applyNightBackdropPalette();
 
     const pX = this.terrain.getPlayerSpawnX();
     const pY = this.terrain.findSurfaceBelow(pX, 300);
@@ -2165,6 +2221,7 @@ export class BattleScene extends Phaser.Scene {
     this.activePlayer = 'player';
     this.selectedWeapon = this.p1SelectedWeapon;
     this.stats.mode = this.gameMode;
+    this.stats.nightMode = this.nightMode;
     this.stats.difficulty = this.difficulty;
     this.enemyLastHp = this.enemy.hp;
     this.aiWasBlockedLastTurn = false;
@@ -2265,6 +2322,7 @@ export class BattleScene extends Phaser.Scene {
       if (f.scene) f.destroy();
     }
     this.flashSprites = [];
+    this.lighting?.clearDynamicLights();
     this.acidRainDrops = [];
     this.acidRainGfx?.clear();
     this.acidSkyTint?.setFillStyle(0x3b6e18, 0);
@@ -2345,13 +2403,14 @@ export class BattleScene extends Phaser.Scene {
 
   private rollWind(isInitial: boolean): void {
     if (isInitial) {
-      let w = (Math.random() * 2 - 1) * 78;
-      if (Math.abs(w) < 10) w = Math.random() < 0.25 ? 0 : (Math.random() < 0.5 ? -22 : 22);
-      this.windAccel = Math.round(w);
+      let w = (Math.random() * 2 - 1) * 92;
+      if (Math.abs(w) < 10) w = Math.random() < 0.2 ? 0 : (Math.random() < 0.5 ? -26 : 26);
+      this.windAccel = Math.round(Phaser.Math.Clamp(w, -WIND_ACCEL_MAX, WIND_ACCEL_MAX));
     } else {
-      // Shift wind each turn: moderate drift with occasional gust reversal
+      // Shift wind each turn: moderate drift with occasional strong gusts or reversals
       const flip = Math.random() < 0.28 ? -0.65 : 1;
-      const delta = (Math.random() * 2 - 1) * 48;
+      const gustSpan = Math.random() < 0.3 ? 76 : 52;
+      const delta = (Math.random() * 2 - 1) * gustSpan;
       let next = this.windAccel * flip + delta;
       if (Math.abs(next) < 8) next = 0;
       this.windAccel = Math.round(Phaser.Math.Clamp(next, -WIND_ACCEL_MAX, WIND_ACCEL_MAX));
@@ -2657,7 +2716,10 @@ export class BattleScene extends Phaser.Scene {
               0.12,
               0.65,
               Math.random() < 0.5 ? 0x9bff54 : 0xc8ff57,
-              { startAlpha: 0.75 },
+              {
+                startAlpha: this.nightMode ? 0.68 : 0.75,
+                depth: this.nightMode ? 53.4 : 35,
+              },
             );
           }
         }
@@ -2676,8 +2738,19 @@ export class BattleScene extends Phaser.Scene {
 
       const x0 = drop.x - dirX * drop.len;
       const y0 = drop.y - dirY * drop.len;
-      this.acidRainGfx.lineStyle(drop.width, drop.bright ? 0xc8ff57 : 0x7ee846, drop.alpha);
-      this.acidRainGfx.lineBetween(x0, y0, drop.x, drop.y);
+      if (this.nightMode) {
+        this.acidRainGfx.lineStyle(drop.width + 2.2, 0x5be834, drop.alpha * 0.22);
+        this.acidRainGfx.lineBetween(x0, y0, drop.x, drop.y);
+        this.acidRainGfx.lineStyle(
+          drop.width,
+          drop.bright ? 0xd8ff78 : 0x92f552,
+          Math.min(0.92, drop.alpha * 0.96),
+        );
+        this.acidRainGfx.lineBetween(x0, y0, drop.x, drop.y);
+      } else {
+        this.acidRainGfx.lineStyle(drop.width, drop.bright ? 0xc8ff57 : 0x7ee846, drop.alpha);
+        this.acidRainGfx.lineBetween(x0, y0, drop.x, drop.y);
+      }
     }
 
     // Subtle sizzle sparks & audio on exposed tanks so players can read exposure vs. cover
@@ -2704,7 +2777,7 @@ export class BattleScene extends Phaser.Scene {
               0.18,
               0.25,
               0x9bff54,
-              { startAlpha: 0.72 },
+              { startAlpha: 0.72, depth: this.nightMode ? 53.4 : 35 },
             );
           }
         }
@@ -2852,6 +2925,16 @@ export class BattleScene extends Phaser.Scene {
     this.syncTankVisuals(this.player, this.playerVis);
     this.syncTankVisuals(this.enemy, this.enemyVis);
     this.updateAcidExposureIndicator(dt);
+    const acidRainActive = this.screen === 'playing' && this.acidRainRoundsLeft > 0 && this.isAcidRainAllowed();
+    this.lighting?.updateAndRender(dt, this.cameras.main, {
+      screen: this.screen,
+      phase: this.phase,
+      activePlayer: this.activePlayer,
+      player: this.player,
+      enemy: this.enemy,
+      projectiles: this.projectiles,
+      acidRainActive,
+    });
     this.syncHud();
   }
 
@@ -2905,8 +2988,9 @@ export class BattleScene extends Phaser.Scene {
     this.updateAmbientWindVfx(dt);
     this.updateAcidRainVfx(dt);
 
-    // 3. Debris, spark/smoke particles, and dramatic final tank explosion sequence
+    // 3. Debris, spark/smoke particles, night lighting timers, and dramatic final tank explosion sequence
     this.updateDebrisAndParticles(dt);
+    this.lighting?.stepTimers(dt, (lx, ly, kind) => this.spawnLightFailureSparks(lx, ly, kind));
     this.updateFinalBlastSequence(dt);
 
     if (this.screen !== 'playing') {
@@ -3691,6 +3775,7 @@ export class BattleScene extends Phaser.Scene {
     );
     this.cameras.main.shake(shellType === 'ap' ? 150 : 120, shellType === 'ap' ? 0.005 : 0.004);
     this.spawnBurstParticles(muzzle.x, muzzle.y, 12, Math.cos(muzzle.angleRad) * 180, Math.sin(muzzle.angleRad) * 180, true);
+    this.lighting?.spawnMuzzleLight(muzzle.x, muzzle.y, shellType);
   }
 
   private splitScatterShell(parent: ProjectileState): void {
@@ -4481,6 +4566,14 @@ export class BattleScene extends Phaser.Scene {
 
     // 1. Carve terrain crater (Acid causes minimal surface dent + stain)
     const craterRes = this.terrain.carveCrater(x, y, craterRadius, p.shellType);
+    this.lighting?.spawnExplosionLight(x, y, p.shellType, p.isBomblet);
+    this.lighting?.checkDestructionFromBlast(
+      x,
+      y,
+      Math.max(craterRadius, weapon.splashMaxRange * 0.72),
+      this.terrain,
+      (lx, ly, kind) => this.spawnLightFailureSparks(lx, ly, kind),
+    );
     const bSpec = this.terrain.getBarrierSpec();
     const isCentralTowerImpact =
       hitCentralTower ||
@@ -5277,6 +5370,14 @@ export class BattleScene extends Phaser.Scene {
 
     // 4. Carve a scorched blast crater under the destroyed tank
     this.terrain.carveCrater(tank.x, tank.y - 4, 42, 'he');
+    this.lighting?.spawnExplosionLight(tank.x, tank.y - 24, 'he', false, 1.35);
+    this.lighting?.checkDestructionFromBlast(
+      tank.x,
+      tank.y - 16,
+      72,
+      this.terrain,
+      (lx, ly, kind) => this.spawnLightFailureSparks(lx, ly, kind),
+    );
 
     // 5. Stage 0 primary fireball + flying turret/scrap debris + embers & billowing smoke
     const bigBoom = this.w(this.add.sprite(tank.x, tank.y - 26, 'explosion-anim').setScale(0.88).setDepth(49));
@@ -5339,6 +5440,7 @@ export class BattleScene extends Phaser.Scene {
       fb.flashAlpha = Math.max(fb.flashAlpha, 0.45);
       this.finalFlashOverlay?.setFillStyle(0xfff0c8, fb.flashAlpha);
       this.spawnShockwaveRing(ox, oy, 0.2, 3.15, 480, 0xffaa44, 0.92);
+      this.lighting?.spawnExplosionLight(ox, oy, 'he', false, 1.3);
 
       const secondBoom = this.w(this.add.sprite(ox, oy, 'explosion-anim').setScale(1.02).setDepth(50));
       secondBoom.play('explode');
@@ -5362,6 +5464,7 @@ export class BattleScene extends Phaser.Scene {
       fb.flashAlpha = Math.max(fb.flashAlpha, 0.28);
       this.finalFlashOverlay?.setFillStyle(0xffe0b2, fb.flashAlpha);
       this.spawnShockwaveRing(ox, oy, 0.18, 2.45, 440, 0xff6622, 0.84);
+      this.lighting?.spawnExplosionLight(ox, oy, 'he', false, 1.25);
 
       const thirdBoom = this.w(this.add.sprite(ox, oy, 'explosion-anim').setScale(1.18).setDepth(51));
       thirdBoom.play('explode');
@@ -5822,6 +5925,9 @@ export class BattleScene extends Phaser.Scene {
     const viewH = cam.worldView.height || 720;
     const dir = this.windAccel > 0 ? 1 : -1;
 
+    const acidActive = this.acidRainRoundsLeft > 0 && this.isAcidRainAllowed();
+    const windParticleDepth = this.nightMode ? 53.3 : 35;
+
     // Vivid airborne wind streaks across the sky
     const streakInterval = Phaser.Math.Clamp(0.15 - strength01 * 0.105, 0.04, 0.15);
     this.windStreakTimer += dt;
@@ -5836,6 +5942,8 @@ export class BattleScene extends Phaser.Scene {
       const speedY = (Math.random() - 0.5) * 20;
       const sx = 0.75 + strength01 * 1.15;
       const sy = 0.7 + strength01 * 0.35;
+      const streakTint = this.nightMode ? (acidActive ? 0xbef5b8 : 0xd0e6ff) : 0xfff2d9;
+      const streakAlpha = this.nightMode ? 0.18 + strength01 * 0.24 : 0.48 + strength01 * 0.34;
 
       this.spawnParticle(
         'wind-streak',
@@ -5847,12 +5955,13 @@ export class BattleScene extends Phaser.Scene {
         sx,
         sx * 0.8,
         0,
-        0xfff2d9,
+        streakTint,
         {
           startScaleY: sy,
           endScaleY: sy * 0.65,
-          startAlpha: 0.48 + strength01 * 0.34,
+          startAlpha: streakAlpha,
           rotation: Math.atan2(speedY, speedX),
+          depth: windParticleDepth,
         },
       );
     }
@@ -5866,6 +5975,8 @@ export class BattleScene extends Phaser.Scene {
       const startY = viewTop + 45 + Math.random() * Math.max(220, viewH - 150);
       const speedX = this.windAccel * 2.9 + dir * (55 + strength01 * 45);
       const sc = 0.65 + Math.random() * 0.5;
+      const dustTint = this.nightMode ? (acidActive ? 0xa4f294 : 0xc0daf8) : 0xfae9cd;
+      const dustAlpha = this.nightMode ? 0.2 + strength01 * 0.22 : 0.62 + strength01 * 0.28;
 
       this.spawnParticle(
         'dust-mote',
@@ -5877,8 +5988,8 @@ export class BattleScene extends Phaser.Scene {
         sc,
         sc * 0.55,
         0,
-        0xfae9cd,
-        { startAlpha: 0.62 + strength01 * 0.28 },
+        dustTint,
+        { startAlpha: dustAlpha, depth: windParticleDepth },
       );
     }
   }
@@ -6026,7 +6137,7 @@ export class BattleScene extends Phaser.Scene {
     endScale: number,
     gravityFactor: number,
     tint?: number,
-    opts?: { startScaleY?: number; endScaleY?: number; startAlpha?: number; rotation?: number },
+    opts?: { startScaleY?: number; endScaleY?: number; startAlpha?: number; rotation?: number; depth?: number },
   ): void {
     const startScaleY = opts?.startScaleY ?? startScale;
     const endScaleY = opts?.endScaleY ?? endScale;
@@ -6036,7 +6147,7 @@ export class BattleScene extends Phaser.Scene {
         .image(x, y, tex)
         .setScale(startScale, startScaleY)
         .setAlpha(startAlpha)
-        .setDepth(35),
+        .setDepth(opts?.depth ?? 35),
     );
     if (opts?.rotation !== undefined) sprite.setRotation(opts.rotation);
     if (tint !== undefined) sprite.setTint(tint);
@@ -6687,6 +6798,7 @@ export class BattleScene extends Phaser.Scene {
       this.audio.getBgmVolume(),
       this.audio.getSfxVolume(),
       { visible: peekVisible, side: this.peekSide, active: peeking },
+      this.nightMode,
     );
   }
 
@@ -6697,6 +6809,23 @@ export class BattleScene extends Phaser.Scene {
     return {
       screen: this.screen,
       gameMode: this.gameMode,
+      nightMode: this.nightMode,
+      lighting: this.lighting
+        ? this.lighting.getDebugState()
+        : {
+            enabled: false,
+            ambientDarkness: 0,
+            acidRainDarker: false,
+            totalLightsCount: 0,
+            activeLightsCount: 0,
+            flickeringLightsCount: 0,
+            destroyedLightsCount: 0,
+            shellLightsCount: 0,
+            explosionLightsCount: 0,
+            povLightActive: false,
+            povLightOwner: 'none',
+            lights: [],
+          },
       activePlayer: this.activePlayer,
       handoffPending: this.phase === 'turn_handoff',
       phase: this.phase,
@@ -6847,6 +6976,7 @@ export class BattleScene extends Phaser.Scene {
   public setTestParams(
     params: Partial<{
       gameMode: GameMode;
+      nightMode: boolean;
       playerHp: number;
       enemyHp: number;
       difficulty: AiDifficulty;
@@ -6869,6 +6999,7 @@ export class BattleScene extends Phaser.Scene {
       }
     }
     if (params.gameMode !== undefined) this.setMode(params.gameMode);
+    if (params.nightMode !== undefined) this.setNightMode(params.nightMode);
     if (params.difficulty !== undefined) this.setDifficulty(params.difficulty);
     if (params.selectedWeapon !== undefined) this.selectPlayerWeapon(params.selectedWeapon);
     if (params.windAccel !== undefined) {

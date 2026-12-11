@@ -840,6 +840,32 @@
       gap: 12px;
       margin-top: 16px;
     }
+    .lighting-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-top: 10px;
+    }
+    .choice-btn.night-selected {
+      border-color: #7ea8ff;
+      background: linear-gradient(180deg, #25365a 0%, #16223b 100%) !important;
+      box-shadow: 0 0 12px rgba(98, 152, 255, 0.35), 0 0 0 1px rgba(154, 194, 255, 0.25) inset;
+    }
+    .choice-btn.night-selected .choice-title { color: #d8e8ff; }
+    .choice-btn.night-selected .choice-sub { color: #8fb4eb; }
+    .hud-night-pill {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: rgba(34, 54, 96, 0.92);
+      border: 1px solid #6b96e8;
+      color: #c2dcff;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.6px;
+      vertical-align: middle;
+    }
     .diff-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -1222,7 +1248,8 @@
       }
       .modal-title { font-size: 26px; }
       .modal-sub { font-size: 11px; margin-top: 3px; }
-      .mode-grid { margin-top: 10px; gap: 8px; }
+      .mode-grid { margin-top: 8px; gap: 8px; }
+      .lighting-grid { margin-top: 6px; gap: 8px; }
       .modal-section-label { margin: 10px 0 6px; font-size: 11px; }
       .choice-btn { padding: 6px 8px; }
       .choice-title { font-size: 13px; }
