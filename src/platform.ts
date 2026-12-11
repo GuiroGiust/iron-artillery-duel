@@ -12,17 +12,10 @@ const DEFAULT_STATS: SavedStats = {
   bestTurns: null,
 };
 
-export function setTouchControls(active: boolean): void {
+export function setTouchControls(_active: boolean): void {
+  // Game uses dedicated, separated DRIVE (left) and AIM/FIRE (right) touch controls in GameHud.
   try {
-    if (!window.pillowfort?.gamepad?.setControls) return;
-    if (active) {
-      window.pillowfort.gamepad.setControls({
-        dpad: 'arrows',
-        a: { label: 'FIRE', key: 'Space' },
-      });
-    } else {
-      window.pillowfort.gamepad.setControls(null);
-    }
+    window.pillowfort?.gamepad?.setControls?.(null);
   } catch {
     // Ignore outside platform iframe
   }
@@ -70,3 +63,79 @@ export async function saveStats(stats: SavedStats): Promise<void> {
     // Sandboxed iframe without localStorage; memoryFallback already updated
   }
 }
+
+export interface AudioSettings {
+  bgmVolume: number;
+  sfxVolume: number;
+}
+
+export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
+  bgmVolume: 0.5,
+  sfxVolume: 1.0,
+};
+
+const AUDIO_SETTINGS_KEY = 'iron_duel_audio_settings';
+
+function sanitizeAudioSettings(raw: unknown): AudioSettings {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_AUDIO_SETTINGS };
+  }
+  const obj = raw as Record<string, unknown>;
+  const bgm =
+    typeof obj.bgmVolume === 'number' && Number.isFinite(obj.bgmVolume)
+      ? Math.max(0, Math.min(1, obj.bgmVolume))
+      : DEFAULT_AUDIO_SETTINGS.bgmVolume;
+  const sfx =
+    typeof obj.sfxVolume === 'number' && Number.isFinite(obj.sfxVolume)
+      ? Math.max(0, Math.min(1, obj.sfxVolume))
+      : DEFAULT_AUDIO_SETTINGS.sfxVolume;
+  return {
+    bgmVolume: Number(bgm.toFixed(4)),
+    sfxVolume: Number(sfx.toFixed(4)),
+  };
+}
+
+export async function loadAudioSettings(): Promise<AudioSettings> {
+  try {
+    if (window.pillowfort?.storage?.get) {
+      const data = await Promise.race([
+        window.pillowfort.storage.get<AudioSettings>(AUDIO_SETTINGS_KEY, DEFAULT_AUDIO_SETTINGS),
+        new Promise<AudioSettings>((resolve) => setTimeout(() => resolve({ ...DEFAULT_AUDIO_SETTINGS }), 400)),
+      ]);
+      return sanitizeAudioSettings(data);
+    }
+  } catch {
+    // Fall back to local/memory
+  }
+
+  try {
+    const raw = window.localStorage.getItem(AUDIO_SETTINGS_KEY);
+    if (raw) {
+      return sanitizeAudioSettings(JSON.parse(raw));
+    }
+  } catch {
+    const mem = memoryFallback.get(AUDIO_SETTINGS_KEY);
+    if (mem) return sanitizeAudioSettings(mem);
+  }
+  return { ...DEFAULT_AUDIO_SETTINGS };
+}
+
+export async function saveAudioSettings(settings: AudioSettings): Promise<void> {
+  const clean = sanitizeAudioSettings(settings);
+  memoryFallback.set(AUDIO_SETTINGS_KEY, clean);
+  try {
+    if (window.pillowfort?.storage?.set) {
+      await window.pillowfort.storage.set(AUDIO_SETTINGS_KEY, clean);
+      return;
+    }
+  } catch {
+    // Fall back to localStorage
+  }
+
+  try {
+    window.localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(clean));
+  } catch {
+    // Sandboxed iframe without localStorage; memoryFallback already updated
+  }
+}
+

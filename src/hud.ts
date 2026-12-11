@@ -1,5 +1,15 @@
 import Phaser from 'phaser';
-import { AiDifficulty, GameMode, MatchStats, ScreenState, ShellType, TankState, TurnPhase, WindState } from './types';
+import {
+  AiDifficulty,
+  GameMode,
+  MatchStats,
+  ScreenState,
+  ShellType,
+  TankState,
+  TurnPhase,
+  WeatherState,
+  WindState,
+} from './types';
 import { WEAPON_ORDER, WEAPONS } from './weapons';
 
 export interface HudCallbacks {
@@ -11,6 +21,8 @@ export interface HudCallbacks {
   onSelectWeapon: (weapon: ShellType) => void;
   onToggleMute: () => boolean;
   onToggleBgmMute: () => boolean;
+  onSetBgmVolume: (volume01: number, commit: boolean) => void;
+  onSetSfxVolume: (volume01: number, commit: boolean) => void;
   onTogglePause: () => void;
   onResumeGame: () => void;
   onRestartMatch: () => void;
@@ -18,173 +30,191 @@ export interface HudCallbacks {
   onFirePointerDown: () => void;
   onFirePointerUp: () => void;
   onAngleAdjust: (deltaDeg: number) => void;
+  onMoveInput: (dir: -1 | 0 | 1) => void;
+  onAimInput: (dir: -1 | 0 | 1) => void;
+  onSplitTap?: () => void;
+  onPeekStart: () => void;
+  onPeekEnd: (wasQuickTap: boolean) => void;
 }
 
-const DIFFICULTY_INFO: Record<AiDifficulty, { label: string; sub: string; desc: string; color: number }> = {
+const DIFFICULTY_INFO: Record<AiDifficulty, { label: string; sub: string; desc: string; colorHex: string }> = {
   recruit: {
     label: 'RECRUIT',
     sub: 'EASY',
     desc: 'RECRUIT (EASY): Wide shot spread  •  Ignores wind  •  Minimal movement',
-    color: 0x7cb342,
+    colorHex: '#7cb342',
   },
   veteran: {
     label: 'VETERAN',
     sub: 'MEDIUM',
     desc: 'VETERAN (MEDIUM): Moderate accuracy  •  Partial wind read  •  Adapts',
-    color: 0xe09f3e,
+    colorHex: '#e09f3e',
   },
   ace: {
     label: 'ACE',
     sub: 'HARD',
     desc: 'ACE (HARD): Full wind ballistics  •  Obstacle clearance  •  Tactical move',
-    color: 0xe35442,
+    colorHex: '#e35442',
   },
 };
+
+const WEAPON_ICON_SRC: Record<ShellType, string> = {
+  he: 'assets/sprites/shell_he.png',
+  scatter: 'assets/sprites/shell_scatter.png',
+  ap: 'assets/sprites/shell_ap.png',
+  acid: 'assets/sprites/shell_acid.png',
+};
+
+const SVG_ARROW_LEFT =
+  '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15.5 5.5L8.5 12L15.5 18.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const SVG_ARROW_RIGHT =
+  '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8.5 5.5L15.5 12L8.5 18.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const SVG_ARROW_UP =
+  '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5.5 15.5L12 8.5L18.5 15.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const SVG_ARROW_DOWN =
+  '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5.5 8.5L12 15.5L18.5 8.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 export class GameHud {
   private scene: Phaser.Scene;
   private cb: HudCallbacks;
+  private root: HTMLElement;
 
-  private playerPlate!: Phaser.GameObjects.Container;
-  private playerPlateBg!: Phaser.GameObjects.Graphics;
-  private playerTitleText!: Phaser.GameObjects.Text;
-  private playerHpFill!: Phaser.GameObjects.Rectangle;
-  private playerHpText!: Phaser.GameObjects.Text;
+  // Top HUD
+  private topBar!: HTMLElement;
+  private playerPlate!: HTMLElement;
+  private playerTitleEl!: HTMLElement;
+  private playerHpFillEl!: HTMLElement;
+  private playerHpTextEl!: HTMLElement;
 
-  private enemyPlate!: Phaser.GameObjects.Container;
-  private enemyPlateBg!: Phaser.GameObjects.Graphics;
-  private enemyTitleText!: Phaser.GameObjects.Text;
-  private enemyHpFill!: Phaser.GameObjects.Rectangle;
-  private enemyHpText!: Phaser.GameObjects.Text;
+  private enemyPlate!: HTMLElement;
+  private enemyTitleEl!: HTMLElement;
+  private enemyHpFillEl!: HTMLElement;
+  private enemyHpTextEl!: HTMLElement;
 
-  private turnBanner!: Phaser.GameObjects.Container;
-  private turnBannerBg!: Phaser.GameObjects.Graphics;
-  private turnLabel!: Phaser.GameObjects.Text;
-  private turnSubLabel!: Phaser.GameObjects.Text;
-  private turnTimerText!: Phaser.GameObjects.Text;
-  private turnTimerTrough!: Phaser.GameObjects.Rectangle;
-  private turnTimerFill!: Phaser.GameObjects.Rectangle;
+  private turnBannerEl!: HTMLElement;
+  private turnLabelEl!: HTMLElement;
+  private turnSubEl!: HTMLElement;
+  private turnTimerEl!: HTMLElement;
+  private turnTimerFillEl!: HTMLElement;
 
-  private windBadge!: Phaser.GameObjects.Container;
-  private windBadgeBg!: Phaser.GameObjects.Graphics;
-  private windArrowGfx!: Phaser.GameObjects.Graphics;
-  private windSpeedText!: Phaser.GameObjects.Text;
+  private windBadgeEl!: HTMLElement;
+  private windArrowEl!: HTMLElement;
+  private windSpeedEl!: HTMLElement;
 
-  private bgmMuteBtn!: Phaser.GameObjects.Container;
-  private bgmMuteBg!: Phaser.GameObjects.Graphics;
-  private bgmMuteLabel!: Phaser.GameObjects.Text;
+  private weatherBadgeEl!: HTMLElement;
+  private weatherRoundsEl!: HTMLElement;
 
-  private muteBtn!: Phaser.GameObjects.Container;
-  private muteBg!: Phaser.GameObjects.Graphics;
-  private muteLabel!: Phaser.GameObjects.Text;
+  private bgmMuteBtn!: HTMLButtonElement;
+  private muteBtn!: HTMLButtonElement;
+  private pauseBtn!: HTMLButtonElement;
 
-  private pauseBtn!: Phaser.GameObjects.Container;
-  private pauseBg!: Phaser.GameObjects.Graphics;
-  private pauseLabel!: Phaser.GameObjects.Text;
-
-  private controlBar!: Phaser.GameObjects.Container;
-  private controlBg!: Phaser.GameObjects.Graphics;
-  private weaponBar!: Phaser.GameObjects.Container;
+  // Bottom HUD
+  private bottomBar!: HTMLElement;
+  private weaponBarEl!: HTMLElement;
+  private weaponToggleBtn!: HTMLButtonElement;
+  private weaponToggleIconEl!: HTMLImageElement;
+  private weaponToggleTagEl!: HTMLElement;
+  private weaponToggleLabelEl!: HTMLElement;
+  private weaponToggleChevronEl!: HTMLElement;
   private weaponCards!: Record<
     ShellType,
     {
-      container: Phaser.GameObjects.Container;
-      bg: Phaser.GameObjects.Graphics;
-      keyBadge: Phaser.GameObjects.Text;
-      nameText: Phaser.GameObjects.Text;
-      subText: Phaser.GameObjects.Text;
+      btn: HTMLButtonElement;
+      keyEl: HTMLElement;
+      nameEl: HTMLElement;
+      subEl: HTMLElement;
     }
   >;
-  private angleValueText!: Phaser.GameObjects.Text;
-  private angleMinusBtn!: Phaser.GameObjects.Container;
-  private anglePlusBtn!: Phaser.GameObjects.Container;
-  private powerFill!: Phaser.GameObjects.Rectangle;
-  private powerLastMarker!: Phaser.GameObjects.Rectangle;
-  private powerPctText!: Phaser.GameObjects.Text;
-  private fireBtn!: Phaser.GameObjects.Container;
-  private fireBtnBg!: Phaser.GameObjects.Graphics;
-  private fireBtnText!: Phaser.GameObjects.Text;
-  private controlsHint!: Phaser.GameObjects.Text;
-  private flightPrompt!: Phaser.GameObjects.Container;
-  private flightPromptBg!: Phaser.GameObjects.Graphics;
-  private flightPromptText!: Phaser.GameObjects.Text;
+  private angleValueEl!: HTMLElement;
+  private angleMinusBtn!: HTMLButtonElement;
+  private anglePlusBtn!: HTMLButtonElement;
+  private powerPctEl!: HTMLElement;
+  private powerFillEl!: HTMLElement;
+  private powerLastMarkerEl!: HTMLElement;
+  private fireBtn!: HTMLButtonElement;
+  private controlsHintEl!: HTMLElement;
 
-  private handoffBackdrop!: Phaser.GameObjects.Rectangle;
-  private handoffOverlay!: Phaser.GameObjects.Container;
-  private handoffCard!: Phaser.GameObjects.Graphics;
-  private handoffTurnSub!: Phaser.GameObjects.Text;
-  private handoffHeading!: Phaser.GameObjects.Text;
-  private handoffDesc!: Phaser.GameObjects.Text;
-  private handoffReadyBtn!: Phaser.GameObjects.Container;
-  private handoffReadyBg!: Phaser.GameObjects.Graphics;
-  private handoffReadyText!: Phaser.GameObjects.Text;
-  private handoffHint!: Phaser.GameObjects.Text;
+  // Separated Mobile Touch Controls
+  private driveLeftBtn!: HTMLButtonElement;
+  private driveRightBtn!: HTMLButtonElement;
+  private aimDownBtn!: HTMLButtonElement;
+  private aimUpBtn!: HTMLButtonElement;
 
-  private pauseBackdrop!: Phaser.GameObjects.Rectangle;
-  private pauseOverlay!: Phaser.GameObjects.Container;
-  private pauseCard!: Phaser.GameObjects.Graphics;
-  private pauseResumeBtn!: Phaser.GameObjects.Container;
-  private pauseResumeBg!: Phaser.GameObjects.Graphics;
-  private pauseRestartBtn!: Phaser.GameObjects.Container;
-  private pauseRestartBg!: Phaser.GameObjects.Graphics;
-  private pauseMenuBtn!: Phaser.GameObjects.Container;
-  private pauseMenuBg!: Phaser.GameObjects.Graphics;
+  // Flight prompt
+  private flightPromptEl!: HTMLButtonElement;
 
-  private titleBackdrop!: Phaser.GameObjects.Rectangle;
-  private titleOverlay!: Phaser.GameObjects.Container;
-  private titleCard!: Phaser.GameObjects.Graphics;
-  private titleHeading!: Phaser.GameObjects.Text;
-  private titleSub!: Phaser.GameObjects.Text;
-  private modeButtons!: Record<
-    GameMode,
-    {
-      container: Phaser.GameObjects.Container;
-      bg: Phaser.GameObjects.Graphics;
-      label: Phaser.GameObjects.Text;
-      sub: Phaser.GameObjects.Text;
-    }
-  >;
-  private diffHeader!: Phaser.GameObjects.Text;
-  private diffButtons!: Record<
-    AiDifficulty,
-    {
-      container: Phaser.GameObjects.Container;
-      bg: Phaser.GameObjects.Graphics;
-      label: Phaser.GameObjects.Text;
-      sub: Phaser.GameObjects.Text;
-    }
-  >;
-  private diffDescText!: Phaser.GameObjects.Text;
-  private p2ModeGroup!: Phaser.GameObjects.Container;
-  private titlePillsText!: Phaser.GameObjects.Text;
-  private startBtn!: Phaser.GameObjects.Container;
-  private startBtnBg!: Phaser.GameObjects.Graphics;
-  private startBtnText!: Phaser.GameObjects.Text;
+  // Discreet Peek-at-Enemy edge arrow button
+  private peekBtn!: HTMLButtonElement;
 
-  private goBackdrop!: Phaser.GameObjects.Rectangle;
-  private gameOverOverlay!: Phaser.GameObjects.Container;
-  private goCard!: Phaser.GameObjects.Graphics;
-  private goTitle!: Phaser.GameObjects.Text;
-  private goSubtitle!: Phaser.GameObjects.Text;
-  private goStatsText!: Phaser.GameObjects.Text;
-  private playAgainBtn!: Phaser.GameObjects.Container;
-  private playAgainBg!: Phaser.GameObjects.Graphics;
-  private playAgainText!: Phaser.GameObjects.Text;
+  // Modals
+  private titleBackdrop!: HTMLElement;
+  private titleSubEl!: HTMLElement;
+  private modeButtons!: Record<GameMode, HTMLButtonElement>;
+  private diffSectionEl!: HTMLElement;
+  private diffButtons!: Record<AiDifficulty, HTMLButtonElement>;
+  private diffDescEl!: HTMLElement;
+  private p2SectionEl!: HTMLElement;
+  private titleControlsLineEl!: HTMLElement;
 
+  private handoffBackdrop!: HTMLElement;
+  private handoffCardEl!: HTMLElement;
+  private handoffTurnSubEl!: HTMLElement;
+  private handoffHeadingEl!: HTMLElement;
+  private handoffDescEl!: HTMLElement;
+  private handoffHintEl!: HTMLElement;
+
+  private pauseBackdrop!: HTMLElement;
+  private bgmVolumeSlider!: HTMLInputElement;
+  private bgmVolumeValueEl!: HTMLElement;
+  private sfxVolumeSlider!: HTMLInputElement;
+  private sfxVolumeValueEl!: HTMLElement;
+
+  private goBackdrop!: HTMLElement;
+  private goTitleEl!: HTMLElement;
+  private goSubtitleEl!: HTMLElement;
+  private goStatsEl!: HTMLElement;
+
+  // State caches to avoid redundant DOM writes
   private selectedMode: GameMode = '1p';
   private selectedDifficulty: AiDifficulty = 'veteran';
   private selectedWeapon: ShellType = 'he';
   private lastShotPower: number | null = null;
   private lastPlayerActive: boolean | null = null;
   private lastEnemyActive: boolean | null = null;
-  private lastBannerColor: number | null = null;
+  private lastBannerKey = '';
   private lastFireCharging: boolean | null = null;
   private lastPausedState: boolean | null = null;
   private lastBgmMutedState: boolean | null = null;
   private lastMasterMutedState: boolean | null = null;
+  private lastBgmSliderKey = '';
+  private lastSfxSliderKey = '';
   private lastHandoffOwner: 'player' | 'enemy' | null = null;
   private lastPlateMode: GameMode | null = null;
   private lastRenderedWindKey = '';
+  private lastRenderedWeatherKey = '';
+  private lastAngleStr = '';
+  private lastPowerPctStr = '';
+  private lastPlayerHpStr = '';
+  private lastEnemyHpStr = '';
+  private lastTurnSubStr = '';
+  private lastTimerStr = '';
+  private lastPeekVisible: boolean | null = null;
+  private lastPeekSide: 'left' | 'right' | null = null;
+  private lastPeekActive: boolean | null = null;
+  private seenTouchPointer = false;
+  private isTouchLayout = false;
+  private weaponBarHidden = false;
+
+  // Active hold state for separated Drive & Aim buttons
+  private activeMoveDir: -1 | 0 | 1 = 0;
+  private activeAimDir: -1 | 0 | 1 = 0;
+  private aimHoldTimer: number | null = null;
+  private activeFirePointerId: number | null = null;
+  private activePeekPointerId: number | null = null;
+  private peekPressStartMs = 0;
+
+  private pointerDetectHandler: (ev: PointerEvent) => void;
+  private blurHandler: () => void;
 
   constructor(
     scene: Phaser.Scene,
@@ -196,946 +226,688 @@ export class GameHud {
     this.cb = cb;
     this.selectedDifficulty = initialDifficulty;
     this.selectedMode = initialMode;
-    this.createElements();
+
+    const existingRoot = document.getElementById('hud-root');
+    if (existingRoot) {
+      this.root = existingRoot;
+      this.root.innerHTML = '';
+    } else {
+      this.root = document.createElement('div');
+      this.root.id = 'hud-root';
+      const parent = document.getElementById('game-container') ?? document.body;
+      parent.appendChild(this.root);
+    }
+
+    this.pointerDetectHandler = (ev: PointerEvent) => {
+      if (ev.pointerType === 'touch' && !this.seenTouchPointer) {
+        this.seenTouchPointer = true;
+        this.layout(this.scene.scale.width, this.scene.scale.height);
+      }
+    };
+    window.addEventListener('pointerdown', this.pointerDetectHandler, { passive: true });
+
+    this.blurHandler = () => this.releaseAllHeldInputs();
+    window.addEventListener('blur', this.blurHandler);
+
+    this.buildDom();
     this.layout(scene.scale.width, scene.scale.height);
   }
 
   public getRootObjects(): Phaser.GameObjects.GameObject[] {
-    return [
-      this.playerPlate,
-      this.enemyPlate,
-      this.turnBanner,
-      this.windBadge,
-      this.controlBar,
-      this.flightPrompt,
-      this.handoffBackdrop,
-      this.handoffOverlay,
-      this.pauseBackdrop,
-      this.pauseOverlay,
-      this.bgmMuteBtn,
-      this.muteBtn,
-      this.pauseBtn,
-      this.titleBackdrop,
-      this.titleOverlay,
-      this.goBackdrop,
-      this.gameOverOverlay,
-    ];
+    return [];
   }
 
-  private createElements(): void {
-    const fontFamily = '"ChakraPetch", sans-serif';
+  public destroy(): void {
+    this.releaseAllHeldInputs();
+    window.removeEventListener('pointerdown', this.pointerDetectHandler);
+    window.removeEventListener('blur', this.blurHandler);
+    this.root.innerHTML = '';
+  }
+
+  private releaseAllHeldInputs(): void {
+    if (this.aimHoldTimer !== null) {
+      window.clearTimeout(this.aimHoldTimer);
+      this.aimHoldTimer = null;
+    }
+    if (this.activeMoveDir !== 0) {
+      this.activeMoveDir = 0;
+      this.cb.onMoveInput(0);
+    }
+    if (this.activeAimDir !== 0) {
+      this.activeAimDir = 0;
+      this.cb.onAimInput(0);
+    }
+    if (this.activeFirePointerId !== null) {
+      this.activeFirePointerId = null;
+      this.cb.onFirePointerUp();
+    }
+    if (this.activePeekPointerId !== null) {
+      this.activePeekPointerId = null;
+      this.cb.onPeekEnd(false);
+    }
+    this.driveLeftBtn?.classList.remove('pressed');
+    this.driveRightBtn?.classList.remove('pressed');
+    this.aimDownBtn?.classList.remove('pressed');
+    this.aimUpBtn?.classList.remove('pressed');
+    this.angleMinusBtn?.classList.remove('pressed');
+    this.anglePlusBtn?.classList.remove('pressed');
+  }
+
+  private el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string,
+  ): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  private bindDriveButton(btn: HTMLButtonElement, dir: -1 | 1): void {
+    let pointerId: number | null = null;
+    const stop = (ev?: PointerEvent) => {
+      if (pointerId === null) return;
+      if (ev && ev.pointerId !== pointerId) return;
+      pointerId = null;
+      btn.classList.remove('pressed');
+      if (this.activeMoveDir === dir) {
+        this.activeMoveDir = 0;
+        this.cb.onMoveInput(0);
+      }
+    };
+    btn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      pointerId = ev.pointerId;
+      try {
+        btn.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic events
+      }
+      btn.classList.add('pressed');
+      this.activeMoveDir = dir;
+      this.cb.onMoveInput(dir);
+    });
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('lostpointercapture', () => stop());
+  }
+
+  private bindAimButton(btn: HTMLButtonElement, dir: -1 | 1, tapStepDeg: number): void {
+    let pointerId: number | null = null;
+    const stop = (ev?: PointerEvent) => {
+      if (pointerId === null) return;
+      if (ev && ev.pointerId !== pointerId) return;
+      pointerId = null;
+      btn.classList.remove('pressed');
+      if (this.aimHoldTimer !== null) {
+        window.clearTimeout(this.aimHoldTimer);
+        this.aimHoldTimer = null;
+      }
+      if (this.activeAimDir === dir) {
+        this.activeAimDir = 0;
+        this.cb.onAimInput(0);
+      }
+    };
+    btn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      pointerId = ev.pointerId;
+      try {
+        btn.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic events
+      }
+      btn.classList.add('pressed');
+      // Immediate crisp nudge on tap
+      this.cb.onAngleAdjust(dir * tapStepDeg);
+      // If held, transition smoothly into continuous barrel rotation
+      if (this.aimHoldTimer !== null) {
+        window.clearTimeout(this.aimHoldTimer);
+      }
+      this.aimHoldTimer = window.setTimeout(() => {
+        this.aimHoldTimer = null;
+        if (pointerId !== null) {
+          this.activeAimDir = dir;
+          this.cb.onAimInput(dir);
+        }
+      }, 150);
+    });
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('lostpointercapture', () => stop());
+  }
+
+  private buildDom(): void {
+    // === TOP HUD ===
+    this.topBar = this.el('div', 'hud-top hud-hidden');
 
     // Player Plate
-    this.playerPlate = this.scene.add.container(0, 0).setDepth(100);
-    this.playerPlateBg = this.scene.add.graphics();
-    this.playerTitleText = this.scene.add
-      .text(12, 8, 'YOU  •  IRON VANGUARD', {
-        fontFamily,
-        fontSize: '13px',
-        fontStyle: 'bold',
-        color: '#8fc2f5',
-      })
-      .setOrigin(0, 0);
-    const pHpTrough = this.scene.add.rectangle(12, 27, 134, 14, 0x2d241e).setOrigin(0, 0);
-    this.playerHpFill = this.scene.add.rectangle(13, 28, 132, 12, 0x3a82c9).setOrigin(0, 0);
-    this.playerHpText = this.scene.add
-      .text(204, 27, '100 / 100', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#f2eadc',
-      })
-      .setOrigin(1, 0);
-    this.playerPlate.add([
-      this.playerPlateBg,
-      this.playerTitleText,
-      pHpTrough,
-      this.playerHpFill,
-      this.playerHpText,
-    ]);
+    this.playerPlate = this.el('div', 'hud-plate');
+    this.playerTitleEl = this.el('div', 'hud-plate-title player', 'YOU  •  IRON VANGUARD');
+    const pHpRow = this.el('div', 'hud-hp-row');
+    const pTrough = this.el('div', 'hud-hp-trough');
+    this.playerHpFillEl = this.el('div', 'hud-hp-fill player');
+    pTrough.appendChild(this.playerHpFillEl);
+    this.playerHpTextEl = this.el('div', 'hud-hp-text', '100 / 100');
+    pHpRow.append(pTrough, this.playerHpTextEl);
+    this.playerPlate.append(this.playerTitleEl, pHpRow);
 
-    // Enemy Plate
-    this.enemyPlate = this.scene.add.container(0, 0).setDepth(100);
-    this.enemyPlateBg = this.scene.add.graphics();
-    this.enemyTitleText = this.scene.add
-      .text(12, 8, 'AI • VETERAN', {
-        fontFamily,
-        fontSize: '13px',
-        fontStyle: 'bold',
-        color: '#ef8f77',
-      })
-      .setOrigin(0, 0);
-    const eHpTrough = this.scene.add.rectangle(12, 27, 134, 14, 0x2d241e).setOrigin(0, 0);
-    this.enemyHpFill = this.scene.add.rectangle(13, 28, 132, 12, 0xd94b3b).setOrigin(0, 0);
-    this.enemyHpText = this.scene.add
-      .text(204, 27, '100 / 100', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#f2eadc',
-      })
-      .setOrigin(1, 0);
-    this.enemyPlate.add([
-      this.enemyPlateBg,
-      this.enemyTitleText,
-      eHpTrough,
-      this.enemyHpFill,
-      this.enemyHpText,
-    ]);
+    // Center Turn Banner + Wind Badge
+    const centerCluster = this.el('div', 'hud-center');
+    this.turnBannerEl = this.el('div', 'hud-turn-banner');
+    this.turnLabelEl = this.el('div', 'hud-turn-label', 'YOUR TURN');
+    const turnMeta = this.el('div', 'hud-turn-meta');
+    this.turnSubEl = this.el('span', 'hud-turn-sub', 'TURN 1 • HE');
+    this.turnTimerEl = this.el('span', 'hud-turn-timer', 'TIME 25s');
+    turnMeta.append(this.turnSubEl, this.turnTimerEl);
+    const timerTrough = this.el('div', 'hud-timer-trough');
+    this.turnTimerFillEl = this.el('div', 'hud-timer-fill');
+    timerTrough.appendChild(this.turnTimerFillEl);
+    this.turnBannerEl.append(this.turnLabelEl, turnMeta, timerTrough);
 
-    // Turn Banner with integrated Turn Timer
-    this.turnBanner = this.scene.add.container(0, 0).setDepth(100);
-    this.turnBannerBg = this.scene.add.graphics();
-    this.turnLabel = this.scene.add
-      .text(0, -13, 'YOUR TURN', {
-        fontFamily,
-        fontSize: '17px',
-        fontStyle: 'bold',
-        color: '#f6d478',
-      })
-      .setOrigin(0.5, 0.5);
-    this.turnSubLabel = this.scene.add
-      .text(-106, 8, 'TURN 1', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#b8a99a',
-      })
-      .setOrigin(0, 0.5);
-    this.turnTimerText = this.scene.add
-      .text(106, 8, 'TIME 25s', {
-        fontFamily,
-        fontSize: '13px',
-        fontStyle: 'bold',
-        color: '#f6d478',
-      })
-      .setOrigin(1, 0.5);
-    this.turnTimerTrough = this.scene.add.rectangle(-108, 21, 216, 5, 0x2b221c).setOrigin(0, 0);
-    this.turnTimerFill = this.scene.add.rectangle(-108, 21, 216, 5, 0x5b9fe3).setOrigin(0, 0);
-    this.turnBanner.add([
-      this.turnBannerBg,
-      this.turnLabel,
-      this.turnSubLabel,
-      this.turnTimerText,
-      this.turnTimerTrough,
-      this.turnTimerFill,
-    ]);
+    this.windBadgeEl = this.el('div', 'hud-wind-badge');
+    const windTag = this.el('span', 'hud-wind-tag', 'WIND');
+    this.windArrowEl = this.el('div', 'hud-wind-arrow');
+    this.windSpeedEl = this.el('span', 'hud-wind-speed', 'CALM');
+    this.windBadgeEl.append(windTag, this.windArrowEl, this.windSpeedEl);
 
-    // Top-screen Wind Indicator Badge (centered below Turn Banner)
-    this.windBadge = this.scene.add.container(0, 0).setDepth(100);
-    this.windBadgeBg = this.scene.add.graphics();
-    const windTag = this.scene.add
-      .text(-94, 0, 'WIND', {
-        fontFamily,
-        fontSize: '11px',
-        fontStyle: 'bold',
-        color: '#a89a8d',
-      })
-      .setOrigin(0, 0.5);
-    this.windArrowGfx = this.scene.add.graphics();
-    this.windSpeedText = this.scene.add
-      .text(94, 0, 'CALM', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#f2e6d4',
-      })
-      .setOrigin(1, 0.5);
-    this.windBadge.add([this.windBadgeBg, windTag, this.windArrowGfx, this.windSpeedText]);
+    this.weatherBadgeEl = this.el('div', 'hud-weather-badge hud-hidden');
+    const weatherLeft = this.el('div', 'hud-weather-left');
+    const weatherIcon = this.el('span', 'hud-weather-icon');
+    weatherIcon.innerHTML =
+      '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">' +
+      '<path d="M5.5 3.5L3.5 9.5M10.5 2.5L8.5 8.5M15.5 4.5L13.5 10.5M7 12L5.5 16.5M12.5 12L11 16.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>' +
+      '</svg>';
+    const weatherLabel = this.el('span', 'hud-weather-label', 'ACID RAIN');
+    weatherLeft.append(weatherIcon, weatherLabel);
+    this.weatherRoundsEl = this.el('span', 'hud-weather-rounds', '2 RNDS');
+    this.weatherBadgeEl.append(weatherLeft, this.weatherRoundsEl);
 
-    // BGM-Only Mute Button
-    this.bgmMuteBtn = this.scene.add.container(0, 0).setDepth(100);
-    this.bgmMuteBg = this.scene.add.graphics();
-    this.bgmMuteLabel = this.scene.add
-      .text(0, 0, 'BGM ON', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#f6d478',
-      })
-      .setOrigin(0.5, 0.5);
-    this.bgmMuteBtn.add([this.bgmMuteBg, this.bgmMuteLabel]);
-    this.bgmMuteBtn
-      .setSize(76, 32)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        const bgmMuted = this.cb.onToggleBgmMute();
-        this.syncBgmButton(bgmMuted);
-      });
+    centerCluster.append(this.turnBannerEl, this.windBadgeEl, this.weatherBadgeEl);
 
-    // Master Mute Button (SFX & Master)
-    this.muteBtn = this.scene.add.container(0, 0).setDepth(100);
-    this.muteBg = this.scene.add.graphics();
-    this.muteLabel = this.scene.add
-      .text(0, 0, 'SFX ON', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#e8dccb',
-      })
-      .setOrigin(0.5, 0.5);
-    this.muteBtn.add([this.muteBg, this.muteLabel]);
-    this.muteBtn
-      .setSize(68, 32)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        const muted = this.cb.onToggleMute();
-        this.lastMasterMutedState = muted;
-        this.muteLabel.setText(muted ? 'MUTED' : 'SFX ON');
-        this.muteLabel.setColor(muted ? '#d8705e' : '#e8dccb');
-        this.drawTopHudBtn(this.muteBg, 68, 32, muted ? 0x8c4a3e : 0x6f5b4a);
-      });
+    // Right Cluster: Enemy Plate + Audio/Pause Buttons
+    const rightCluster = this.el('div', 'hud-right');
+    this.enemyPlate = this.el('div', 'hud-plate');
+    this.enemyTitleEl = this.el('div', 'hud-plate-title enemy', 'AI  •  VETERAN');
+    const eHpRow = this.el('div', 'hud-hp-row');
+    const eTrough = this.el('div', 'hud-hp-trough');
+    this.enemyHpFillEl = this.el('div', 'hud-hp-fill enemy');
+    eTrough.appendChild(this.enemyHpFillEl);
+    this.enemyHpTextEl = this.el('div', 'hud-hp-text', '100 / 100');
+    eHpRow.append(eTrough, this.enemyHpTextEl);
+    this.enemyPlate.append(this.enemyTitleEl, eHpRow);
 
-    // Pause Button
-    this.pauseBtn = this.scene.add.container(0, 0).setDepth(100);
-    this.pauseBg = this.scene.add.graphics();
-    this.pauseLabel = this.scene.add
-      .text(0, 0, 'PAUSE', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#e8dccb',
-      })
-      .setOrigin(0.5, 0.5);
-    this.pauseBtn.add([this.pauseBg, this.pauseLabel]);
-    this.pauseBtn
-      .setSize(72, 32)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onTogglePause();
-      });
+    const utilBtns = this.el('div', 'hud-util-btns');
+    this.bgmMuteBtn = this.el('button', 'hud-util-btn bgm-on', 'BGM ON');
+    this.bgmMuteBtn.type = 'button';
+    this.bgmMuteBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      const bgmMuted = this.cb.onToggleBgmMute();
+      this.syncBgmButton(bgmMuted);
+    });
 
-    // === BOTTOM-CENTER CONTROL BAR + WEAPON SELECTOR ===
-    this.controlBar = this.scene.add.container(0, 0).setDepth(100);
+    this.muteBtn = this.el('button', 'hud-util-btn', 'SFX ON');
+    this.muteBtn.type = 'button';
+    this.muteBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      const muted = this.cb.onToggleMute();
+      this.syncMasterMuteButton(muted);
+    });
 
-    this.weaponBar = this.scene.add.container(0, -58);
+    this.pauseBtn = this.el('button', 'hud-util-btn', 'PAUSE');
+    this.pauseBtn.type = 'button';
+    this.pauseBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      this.cb.onTogglePause();
+    });
+
+    utilBtns.append(this.bgmMuteBtn, this.muteBtn, this.pauseBtn);
+    rightCluster.append(this.enemyPlate, utilBtns);
+
+    this.topBar.append(this.playerPlate, centerCluster, rightCluster);
+
+    // === BOTTOM CONTROL BAR ===
+    this.bottomBar = this.el('div', 'hud-bottom hud-hidden');
+
+    this.weaponBarEl = this.el('div', 'weapon-bar');
     this.weaponCards = {} as GameHud['weaponCards'];
-    const cardSpacing = 144;
-    const halfSpan = (WEAPON_ORDER.length - 1) * 0.5;
-    for (let i = 0; i < WEAPON_ORDER.length; i++) {
-      const wId = WEAPON_ORDER[i];
+    for (const wId of WEAPON_ORDER) {
       const spec = WEAPONS[wId];
-      const cx = (i - halfSpan) * cardSpacing;
-      const card = this.scene.add.container(cx, 0);
-      const bg = this.scene.add.graphics();
-      const keyBadge = this.scene.add
-        .text(-63, 0, `[${spec.keyHint}]`, {
-          fontFamily,
-          fontSize: '11px',
-          fontStyle: 'bold',
-          color: '#b8a99a',
-        })
-        .setOrigin(0, 0.5);
-      const icon = this.scene.add
-        .image(-33, 0, spec.textureKey)
-        .setScale(0.105)
-        .setOrigin(0.5, 0.5);
-      const nameText = this.scene.add
-        .text(-16, -7, spec.name, {
-          fontFamily,
-          fontSize: '12px',
-          fontStyle: 'bold',
-          color: '#f2e6d4',
-        })
-        .setOrigin(0, 0.5);
-      const subText = this.scene.add
-        .text(-16, 9, spec.subtitle, {
-          fontFamily,
-          fontSize: '9px',
-          fontStyle: 'bold',
-          color: '#a89a8d',
-        })
-        .setOrigin(0, 0.5);
+      const btn = this.el('button', 'weapon-card');
+      btn.type = 'button';
+      btn.dataset.weapon = wId;
 
-      card.add([bg, keyBadge, icon, nameText, subText]);
-      card
-        .setSize(138, 42)
-        .setInteractive({ useHandCursor: true })
-        .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-          event?.stopPropagation?.();
-          this.cb.onSelectWeapon(wId);
-        });
+      const keyEl = this.el('span', 'weapon-key', `[${spec.keyHint}]`);
+      const icon = document.createElement('img');
+      icon.className = 'weapon-icon';
+      icon.src = WEAPON_ICON_SRC[wId];
+      icon.alt = spec.name;
+      icon.draggable = false;
 
-      this.weaponBar.add(card);
-      this.weaponCards[wId] = { container: card, bg, keyBadge, nameText, subText };
+      const textWrap = this.el('span', 'weapon-text');
+      const nameEl = this.el('span', 'weapon-name', spec.name);
+      const subEl = this.el('span', 'weapon-sub', spec.subtitle);
+      textWrap.append(nameEl, subEl);
+
+      btn.append(keyEl, icon, textWrap);
+      btn.addEventListener('pointerdown', (ev) => {
+        ev.stopPropagation();
+        this.cb.onSelectWeapon(wId);
+      });
+
+      this.weaponBarEl.appendChild(btn);
+      this.weaponCards[wId] = { btn, keyEl, nameEl, subEl };
     }
 
-    this.controlBg = this.scene.add.graphics();
-    this.controlBg.fillStyle(0x1b1511, 0.9);
-    this.controlBg.lineStyle(2, 0x7c6047, 1);
-    this.controlBg.fillRoundedRect(-272, -30, 544, 60, 10);
-    this.controlBg.strokeRoundedRect(-272, -30, 544, 60, 10);
+    const bottomMain = this.el('div', 'hud-bottom-main');
 
-    const angleTag = this.scene.add
-      .text(-195, -14, 'BARREL', {
-        fontFamily,
-        fontSize: '11px',
-        fontStyle: 'bold',
-        color: '#a89a8d',
-      })
-      .setOrigin(0.5, 0.5);
+    // LEFT MOBILE TOUCH GROUP: DRIVE ONLY (Left / Right)
+    const driveGroup = this.el('div', 'touch-pad-group touch-drive-group');
+    driveGroup.appendChild(this.el('div', 'touch-pad-label', 'DRIVE'));
+    const driveRow = this.el('div', 'touch-pad-row');
+    this.driveLeftBtn = this.el('button', 'touch-action-btn');
+    this.driveLeftBtn.type = 'button';
+    this.driveLeftBtn.setAttribute('aria-label', 'Drive Left');
+    this.driveLeftBtn.innerHTML = SVG_ARROW_LEFT;
+    this.driveRightBtn = this.el('button', 'touch-action-btn');
+    this.driveRightBtn.type = 'button';
+    this.driveRightBtn.setAttribute('aria-label', 'Drive Right');
+    this.driveRightBtn.innerHTML = SVG_ARROW_RIGHT;
+    this.bindDriveButton(this.driveLeftBtn, -1);
+    this.bindDriveButton(this.driveRightBtn, 1);
+    driveRow.append(this.driveLeftBtn, this.driveRightBtn);
+    driveGroup.appendChild(driveRow);
 
-    this.angleValueText = this.scene.add
-      .text(-195, 6, '45°', {
-        fontFamily,
-        fontSize: '20px',
-        fontStyle: 'bold',
-        color: '#f2e6d0',
-      })
-      .setOrigin(0.5, 0.5);
+    // CENTER CONTROL DOCK (Barrel readout, Shot Power, Hold to Fire)
+    const controlDock = this.el('div', 'control-dock');
 
-    this.angleMinusBtn = this.makeSmallBtn(-244, 0, '-', () => this.cb.onAngleAdjust(-2));
-    this.anglePlusBtn = this.makeSmallBtn(-146, 0, '+', () => this.cb.onAngleAdjust(2));
+    const barrelSection = this.el('div', 'barrel-section');
+    this.angleMinusBtn = this.el('button', 'step-btn', '−');
+    this.angleMinusBtn.type = 'button';
+    this.angleMinusBtn.setAttribute('aria-label', 'Lower Barrel');
+    this.bindAimButton(this.angleMinusBtn, -1, 2);
 
-    const pwrTag = this.scene.add
-      .text(-22, -14, 'SHOT POWER', {
-        fontFamily,
-        fontSize: '11px',
-        fontStyle: 'bold',
-        color: '#a89a8d',
-      })
-      .setOrigin(0.5, 0.5);
+    const barrelReadout = this.el('div', 'barrel-readout');
+    barrelReadout.appendChild(this.el('div', 'dock-label', 'BARREL'));
+    this.angleValueEl = this.el('div', 'barrel-value', '45°');
+    barrelReadout.appendChild(this.angleValueEl);
 
-    this.powerPctText = this.scene.add
-      .text(68, -14, 'READY', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#f6d478',
-      })
-      .setOrigin(1, 0.5);
+    this.anglePlusBtn = this.el('button', 'step-btn', '+');
+    this.anglePlusBtn.type = 'button';
+    this.anglePlusBtn.setAttribute('aria-label', 'Raise Barrel');
+    this.bindAimButton(this.anglePlusBtn, 1, 2);
 
-    const powerTrough = this.scene.add.rectangle(-95, -2, 166, 16, 0x2b221c).setOrigin(0, 0).setStrokeStyle(1, 0x5c4a3c);
-    this.powerFill = this.scene.add.rectangle(-93, 0, 162, 12, 0xe0a836).setOrigin(0, 0).setScale(0, 1);
-    this.powerLastMarker = this.scene.add.rectangle(-95, 6, 3, 18, 0xffffff, 0.9).setVisible(false);
+    barrelSection.append(this.angleMinusBtn, barrelReadout, this.anglePlusBtn);
 
-    this.fireBtn = this.scene.add.container(166, 0);
-    this.fireBtnBg = this.scene.add.graphics();
-    this.drawFireBtn(false);
-    this.fireBtnText = this.scene.add
-      .text(0, 0, 'HOLD TO FIRE', {
-        fontFamily,
-        fontSize: '15px',
-        fontStyle: 'bold',
-        color: '#1b130e',
-      })
-      .setOrigin(0.5, 0.5);
-    this.fireBtn.add([this.fireBtnBg, this.fireBtnText]);
-    this.fireBtn
-      .setSize(134, 44)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onFirePointerDown();
-      })
-      .on('pointerup', () => this.cb.onFirePointerUp())
-      .on('pointerout', () => this.cb.onFirePointerUp());
+    const powerSection = this.el('div', 'power-section');
+    const powerHeader = this.el('div', 'power-header');
+    powerHeader.appendChild(this.el('span', 'dock-label', 'SHOT POWER'));
+    this.powerPctEl = this.el('span', 'power-pct', 'READY');
+    powerHeader.appendChild(this.powerPctEl);
 
-    this.controlsHint = this.scene.add
-      .text(0, 44, 'A/D Move  •  W/S Aim  •  1-4 Shell  •  Hold SPACE to Fire', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#d8cbb8',
-      })
-      .setOrigin(0.5, 0.5)
-      .setShadow(0, 2, 'rgba(0,0,0,0.85)', 3);
+    const powerTrough = this.el('div', 'power-trough');
+    this.powerFillEl = this.el('div', 'power-fill');
+    this.powerLastMarkerEl = this.el('div', 'power-last-marker hud-hidden');
+    powerTrough.append(this.powerFillEl, this.powerLastMarkerEl);
+    powerSection.append(powerHeader, powerTrough);
 
-    this.controlBar.add([
-      this.weaponBar,
-      this.controlBg,
-      angleTag,
-      this.angleValueText,
-      this.angleMinusBtn,
-      this.anglePlusBtn,
-      pwrTag,
-      this.powerPctText,
-      powerTrough,
-      this.powerFill,
-      this.powerLastMarker,
-      this.fireBtn,
-      this.controlsHint,
-    ]);
-    this.refreshWeaponCards(false);
+    this.fireBtn = this.el('button', 'fire-btn', 'HOLD TO FIRE');
+    this.fireBtn.type = 'button';
+    const releaseFire = (ev?: PointerEvent) => {
+      if (this.activeFirePointerId === null) return;
+      if (ev && ev.pointerId !== this.activeFirePointerId) return;
+      this.activeFirePointerId = null;
+      this.cb.onFirePointerUp();
+    };
+    this.fireBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      this.activeFirePointerId = ev.pointerId;
+      try {
+        this.fireBtn.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic events
+      }
+      this.cb.onFirePointerDown();
+    });
+    this.fireBtn.addEventListener('pointerup', releaseFire);
+    this.fireBtn.addEventListener('pointercancel', releaseFire);
+    this.fireBtn.addEventListener('lostpointercapture', () => releaseFire());
 
-    // Mid-flight scatter split prompt
-    this.flightPrompt = this.scene.add.container(0, 0).setDepth(100).setVisible(false);
-    this.flightPromptBg = this.scene.add.graphics();
-    this.flightPromptBg.fillStyle(0x1f1611, 0.9);
-    this.flightPromptBg.lineStyle(2, 0xff7b47, 1);
-    this.flightPromptBg.fillRoundedRect(-176, -18, 352, 36, 8);
-    this.flightPromptBg.strokeRoundedRect(-176, -18, 352, 36, 8);
-    this.flightPromptText = this.scene.add
-      .text(0, 0, 'PRESS SPACE OR CLICK TO SPLIT SHELL!', {
-        fontFamily,
-        fontSize: '14px',
-        fontStyle: 'bold',
-        color: '#ffb088',
-      })
-      .setOrigin(0.5, 0.5);
-    this.flightPrompt.add([this.flightPromptBg, this.flightPromptText]);
+    controlDock.append(barrelSection, powerSection, this.fireBtn);
 
-    // === 2P TURN-READY HANDOFF OVERLAY ===
-    this.handoffBackdrop = this.scene.add
-      .rectangle(0, 0, 1280, 720, 0x0f0b09, 0.56)
-      .setOrigin(0, 0)
-      .setDepth(95)
-      .setVisible(false)
-      .setInteractive()
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-      });
+    // COMPACT WEAPON DRAWER TOGGLE BUTTON (hides/unhides bullet types)
+    this.weaponToggleBtn = this.el('button', 'weapon-toggle-btn');
+    this.weaponToggleBtn.type = 'button';
+    const toggleTop = this.el('span', 'weapon-toggle-top');
+    this.weaponToggleIconEl = document.createElement('img');
+    this.weaponToggleIconEl.className = 'weapon-toggle-icon';
+    this.weaponToggleIconEl.src = WEAPON_ICON_SRC[this.selectedWeapon];
+    this.weaponToggleIconEl.alt = '';
+    this.weaponToggleIconEl.draggable = false;
+    this.weaponToggleTagEl = this.el('span', 'weapon-toggle-tag', WEAPONS[this.selectedWeapon].shortTag);
+    toggleTop.append(this.weaponToggleIconEl, this.weaponToggleTagEl);
 
-    this.handoffOverlay = this.scene.add.container(0, 0).setDepth(191).setVisible(false);
-    this.handoffCard = this.scene.add.graphics();
+    const toggleAction = this.el('span', 'weapon-toggle-action');
+    this.weaponToggleLabelEl = this.el('span', 'weapon-toggle-label', 'HIDE');
+    this.weaponToggleChevronEl = this.el('span', 'weapon-toggle-chevron');
+    this.weaponToggleChevronEl.innerHTML = SVG_ARROW_DOWN;
+    toggleAction.append(this.weaponToggleLabelEl, this.weaponToggleChevronEl);
 
-    this.handoffTurnSub = this.scene.add
-      .text(0, -84, 'PASS & PLAY  •  TURN 1', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#c8bba8',
-        letterSpacing: 1.5,
-      })
-      .setOrigin(0.5, 0.5);
+    this.weaponToggleBtn.append(toggleTop, toggleAction);
+    this.weaponToggleBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+    });
+    this.weaponToggleBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.toggleWeaponBar();
+    });
 
-    this.handoffHeading = this.scene.add
-      .text(0, -40, "PLAYER 1'S TURN", {
-        fontFamily,
-        fontSize: '34px',
-        fontStyle: 'bold',
-        color: '#8fc2f5',
-      })
-      .setOrigin(0.5, 0.5)
-      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
+    // RIGHT MOBILE TOUCH GROUP: AIM ONLY (Down / Up), physically separated from DRIVE
+    const aimGroup = this.el('div', 'touch-pad-group touch-aim-group');
+    aimGroup.appendChild(this.el('div', 'touch-pad-label', 'AIM'));
+    const aimRow = this.el('div', 'touch-pad-row');
+    this.aimDownBtn = this.el('button', 'touch-action-btn');
+    this.aimDownBtn.type = 'button';
+    this.aimDownBtn.setAttribute('aria-label', 'Aim Down');
+    this.aimDownBtn.innerHTML = SVG_ARROW_DOWN;
+    this.aimUpBtn = this.el('button', 'touch-action-btn');
+    this.aimUpBtn.type = 'button';
+    this.aimUpBtn.setAttribute('aria-label', 'Aim Up');
+    this.aimUpBtn.innerHTML = SVG_ARROW_UP;
+    this.bindAimButton(this.aimDownBtn, -1, 1);
+    this.bindAimButton(this.aimUpBtn, 1, 1);
+    aimRow.append(this.aimDownBtn, this.aimUpBtn);
+    aimGroup.appendChild(aimRow);
 
-    this.handoffDesc = this.scene.add
-      .text(0, 2, 'Pass controls to Player 1 (Blue Tank)  •  Timer paused', {
-        fontFamily,
-        fontSize: '13px',
-        fontStyle: 'bold',
-        color: '#dfd2c2',
-      })
-      .setOrigin(0.5, 0.5);
+    bottomMain.append(driveGroup, controlDock, this.weaponToggleBtn, aimGroup);
 
-    this.handoffReadyBtn = this.scene.add.container(0, 56);
-    this.handoffReadyBg = this.scene.add.graphics();
-    this.drawPrimaryBtn(this.handoffReadyBg, 252, 48, false);
-    this.handoffReadyText = this.scene.add
-      .text(0, 0, 'READY / START TURN', {
-        fontFamily,
-        fontSize: '17px',
-        fontStyle: 'bold',
-        color: '#1b120c',
-      })
-      .setOrigin(0.5, 0.5);
-    this.handoffReadyBtn.add([this.handoffReadyBg, this.handoffReadyText]);
-    this.handoffReadyBtn
-      .setSize(252, 48)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => this.drawPrimaryBtn(this.handoffReadyBg, 252, 48, true))
-      .on('pointerout', () => this.drawPrimaryBtn(this.handoffReadyBg, 252, 48, false))
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onConfirmHandoff();
-      });
+    this.controlsHintEl = this.el(
+      'div',
+      'controls-hint',
+      'A/D Move  •  W/S Aim  •  1-4 Shell  •  Hold SPACE to Fire',
+    );
 
-    this.handoffHint = this.scene.add
-      .text(0, 98, 'PRESS SPACE OR ENTER TO BEGIN TURN', {
-        fontFamily,
-        fontSize: '11px',
-        fontStyle: 'bold',
-        color: '#a89a8d',
-        letterSpacing: 1.2,
-      })
-      .setOrigin(0.5, 0.5);
+    this.bottomBar.append(this.weaponBarEl, bottomMain, this.controlsHintEl);
 
-    this.handoffOverlay.add([
-      this.handoffCard,
-      this.handoffTurnSub,
-      this.handoffHeading,
-      this.handoffDesc,
-      this.handoffReadyBtn,
-      this.handoffHint,
-    ]);
-    this.drawHandoffCard('player');
+    // === FLIGHT PROMPT ===
+    this.flightPromptEl = this.el('button', 'flight-prompt hud-hidden', 'PRESS SPACE OR CLICK TO SPLIT SHELL!');
+    this.flightPromptEl.type = 'button';
+    this.flightPromptEl.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      this.cb.onSplitTap?.();
+    });
 
-    // === PAUSE OVERLAY ===
-    this.pauseBackdrop = this.scene.add
-      .rectangle(0, 0, 1280, 720, 0x0f0b09, 0.62)
-      .setOrigin(0, 0)
-      .setDepth(195)
-      .setVisible(false)
-      .setInteractive()
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-      });
-
-    this.pauseOverlay = this.scene.add.container(0, 0).setDepth(196).setVisible(false);
-    this.pauseCard = this.scene.add.graphics();
-    this.pauseCard.fillStyle(0x1f1713, 0.95);
-    this.pauseCard.lineStyle(3, 0xc7803c, 1);
-    this.pauseCard.fillRoundedRect(-210, -142, 420, 284, 12);
-    this.pauseCard.strokeRoundedRect(-210, -142, 420, 284, 12);
-    this.pauseCard.lineStyle(1.5, 0x6f5b4a, 0.65);
-    this.pauseCard.strokeRoundedRect(-202, -134, 404, 268, 9);
-
-    const pauseHeading = this.scene.add
-      .text(0, -96, 'PAUSED', {
-        fontFamily,
-        fontSize: '40px',
-        fontStyle: 'bold',
-        color: '#f2d084',
-      })
-      .setOrigin(0.5, 0.5)
-      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
-
-    const pauseSub = this.scene.add
-      .text(0, -56, 'BATTLE SUSPENDED  •  ESC OR P TO RESUME', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#c8bba8',
-        letterSpacing: 1.4,
-      })
-      .setOrigin(0.5, 0.5);
-
-    this.pauseResumeBtn = this.scene.add.container(0, -6);
-    this.pauseResumeBg = this.scene.add.graphics();
-    this.drawPrimaryBtn(this.pauseResumeBg, 224, 48, false);
-    const resumeTxt = this.scene.add
-      .text(0, 0, 'RESUME', {
-        fontFamily,
-        fontSize: '19px',
-        fontStyle: 'bold',
-        color: '#1b120c',
-      })
-      .setOrigin(0.5, 0.5);
-    this.pauseResumeBtn.add([this.pauseResumeBg, resumeTxt]);
-    this.pauseResumeBtn
-      .setSize(224, 48)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => this.drawPrimaryBtn(this.pauseResumeBg, 224, 48, true))
-      .on('pointerout', () => this.drawPrimaryBtn(this.pauseResumeBg, 224, 48, false))
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onResumeGame();
-      });
-
-    this.pauseRestartBtn = this.scene.add.container(0, 52);
-    this.pauseRestartBg = this.scene.add.graphics();
-    this.drawSecondaryBtn(this.pauseRestartBg, 224, 40, false);
-    const restartTxt = this.scene.add
-      .text(0, 0, 'RESTART MATCH', {
-        fontFamily,
-        fontSize: '15px',
-        fontStyle: 'bold',
-        color: '#f2e6d4',
-      })
-      .setOrigin(0.5, 0.5);
-    this.pauseRestartBtn.add([this.pauseRestartBg, restartTxt]);
-    this.pauseRestartBtn
-      .setSize(224, 40)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => this.drawSecondaryBtn(this.pauseRestartBg, 224, 40, true))
-      .on('pointerout', () => this.drawSecondaryBtn(this.pauseRestartBg, 224, 40, false))
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onRestartMatch();
-      });
-
-    this.pauseMenuBtn = this.scene.add.container(0, 102);
-    this.pauseMenuBg = this.scene.add.graphics();
-    this.drawSecondaryBtn(this.pauseMenuBg, 224, 40, false);
-    const menuTxt = this.scene.add
-      .text(0, 0, 'MAIN MENU', {
-        fontFamily,
-        fontSize: '15px',
-        fontStyle: 'bold',
-        color: '#d8cbb8',
-      })
-      .setOrigin(0.5, 0.5);
-    this.pauseMenuBtn.add([this.pauseMenuBg, menuTxt]);
-    this.pauseMenuBtn
-      .setSize(224, 40)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => this.drawSecondaryBtn(this.pauseMenuBg, 224, 40, true))
-      .on('pointerout', () => this.drawSecondaryBtn(this.pauseMenuBg, 224, 40, false))
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onMainMenu();
-      });
-
-    this.pauseOverlay.add([
-      this.pauseCard,
-      pauseHeading,
-      pauseSub,
-      this.pauseResumeBtn,
-      this.pauseRestartBtn,
-      this.pauseMenuBtn,
-    ]);
+    // === DISCREET PEEK-AT-ENEMY EDGE ARROW ===
+    this.peekBtn = this.el('button', 'peek-enemy-btn peek-right hud-hidden');
+    this.peekBtn.type = 'button';
+    this.peekBtn.setAttribute('aria-label', 'Peek at enemy');
+    this.peekBtn.title = 'Hold or click to peek at enemy';
+    this.peekBtn.innerHTML = SVG_ARROW_RIGHT;
+    const endPeek = (ev: PointerEvent | undefined, allowQuickTap: boolean) => {
+      if (this.activePeekPointerId === null) return;
+      if (ev && ev.pointerId !== this.activePeekPointerId) return;
+      this.activePeekPointerId = null;
+      const heldMs = performance.now() - this.peekPressStartMs;
+      this.cb.onPeekEnd(allowQuickTap && heldMs < 240);
+    };
+    this.peekBtn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      this.activePeekPointerId = ev.pointerId;
+      this.peekPressStartMs = performance.now();
+      try {
+        this.peekBtn.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture failure on synthetic events
+      }
+      this.cb.onPeekStart();
+    });
+    this.peekBtn.addEventListener('pointerup', (ev) => endPeek(ev, true));
+    this.peekBtn.addEventListener('pointercancel', (ev) => endPeek(ev, false));
+    this.peekBtn.addEventListener('lostpointercapture', () => endPeek(undefined, false));
 
     // === TITLE OVERLAY ===
-    this.titleBackdrop = this.scene.add.rectangle(0, 0, 1280, 720, 0x110c09, 0.45).setOrigin(0, 0).setDepth(199);
-    this.titleOverlay = this.scene.add.container(0, 0).setDepth(200);
-    this.titleCard = this.scene.add.graphics();
-    this.titleCard.fillStyle(0x1f1713, 0.92);
-    this.titleCard.lineStyle(3, 0xb87638, 1);
-    this.titleCard.fillRoundedRect(-300, -198, 600, 396, 12);
-    this.titleCard.strokeRoundedRect(-300, -198, 600, 396, 12);
+    this.titleBackdrop = this.el('div', 'hud-modal-backdrop title-bg');
+    const titleCard = this.el('div', 'hud-modal-card');
+    titleCard.appendChild(this.el('h1', 'modal-title', 'IRON ARTILLERY DUEL'));
+    this.titleSubEl = this.el('div', 'modal-sub', 'TURN-BASED SCRAP YARD TANK COMBAT');
+    titleCard.appendChild(this.titleSubEl);
 
-    this.titleHeading = this.scene.add
-      .text(0, -154, 'IRON ARTILLERY DUEL', {
-        fontFamily,
-        fontSize: '38px',
-        fontStyle: 'bold',
-        color: '#f2d084',
-      })
-      .setOrigin(0.5, 0.5)
-      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
-
-    this.titleSub = this.scene.add
-      .text(0, -116, 'TURN-BASED SCRAP YARD TANK COMBAT', {
-        fontFamily,
-        fontSize: '13px',
-        fontStyle: 'bold',
-        color: '#c8bba8',
-        letterSpacing: 1.8,
-      })
-      .setOrigin(0.5, 0.5);
-
+    const modeGrid = this.el('div', 'mode-grid');
     this.modeButtons = {} as GameHud['modeButtons'];
-    const modes: { id: GameMode; label: string; sub: string; x: number }[] = [
-      { id: '1p', label: '1P VS AI', sub: 'SOLO CAMPAIGN', x: -132 },
-      { id: '2p', label: '2P LOCAL', sub: 'PASS & PLAY', x: 132 },
+    const modeDefs: { id: GameMode; title: string; sub: string }[] = [
+      { id: '1p', title: '1P VS AI', sub: 'SOLO CAMPAIGN' },
+      { id: '2p', title: '2P LOCAL', sub: 'PASS & PLAY' },
     ];
-    for (const m of modes) {
-      const container = this.scene.add.container(m.x, -72);
-      const bg = this.scene.add.graphics();
-      const label = this.scene.add
-        .text(0, -7, m.label, {
-          fontFamily,
-          fontSize: '16px',
-          fontStyle: 'bold',
-          color: '#f2e6d4',
-        })
-        .setOrigin(0.5, 0.5);
-      const sub = this.scene.add
-        .text(0, 11, m.sub, {
-          fontFamily,
-          fontSize: '11px',
-          fontStyle: 'bold',
-          color: '#b8a99a',
-        })
-        .setOrigin(0.5, 0.5);
-      container.add([bg, label, sub]);
-      container
-        .setSize(248, 44)
-        .setInteractive({ useHandCursor: true })
-        .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-          event?.stopPropagation?.();
-          this.setMode(m.id);
-          this.cb.onSelectMode(m.id);
-        });
-      this.modeButtons[m.id] = { container, bg, label, sub };
-    }
-
-    this.diffHeader = this.scene.add
-      .text(0, -28, 'SELECT AI OPPONENT DIFFICULTY', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#a89a8d',
-        letterSpacing: 1.5,
-      })
-      .setOrigin(0.5, 0.5);
-
-    this.diffButtons = {} as GameHud['diffButtons'];
-    const diffs: AiDifficulty[] = ['recruit', 'veteran', 'ace'];
-    for (let i = 0; i < diffs.length; i++) {
-      const diff = diffs[i];
-      const info = DIFFICULTY_INFO[diff];
-      const bx = (i - 1) * 172;
-      const by = 10;
-      const container = this.scene.add.container(bx, by);
-      const bg = this.scene.add.graphics();
-      const label = this.scene.add
-        .text(0, -7, info.label, {
-          fontFamily,
-          fontSize: '16px',
-          fontStyle: 'bold',
-          color: '#f2e6d4',
-        })
-        .setOrigin(0.5, 0.5);
-      const sub = this.scene.add
-        .text(0, 12, info.sub, {
-          fontFamily,
-          fontSize: '11px',
-          fontStyle: 'bold',
-          color: '#b8a99a',
-        })
-        .setOrigin(0.5, 0.5);
-      container.add([bg, label, sub]);
-      container
-        .setSize(156, 48)
-        .setInteractive({ useHandCursor: true })
-        .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-          event?.stopPropagation?.();
-          this.setDifficulty(diff);
-          this.cb.onSelectDifficulty(diff);
-        });
-      this.diffButtons[diff] = { container, bg, label, sub };
-    }
-
-    this.diffDescText = this.scene.add
-      .text(0, 52, DIFFICULTY_INFO[this.selectedDifficulty].desc, {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#dfd2c2',
-      })
-      .setOrigin(0.5, 0.5);
-
-    // 2P Local Matchup Info Group (shown when 2P Local mode is active)
-    this.p2ModeGroup = this.scene.add.container(0, 0).setVisible(false);
-    const p2Header = this.scene.add
-      .text(0, -28, 'LOCAL PASS-AND-PLAY MATCHUP', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#a89a8d',
-        letterSpacing: 1.5,
-      })
-      .setOrigin(0.5, 0.5);
-    const p2CardsGfx = this.scene.add.graphics();
-    p2CardsGfx.fillStyle(0x162230, 0.94);
-    p2CardsGfx.lineStyle(2, 0x5b9fe3, 1);
-    p2CardsGfx.fillRoundedRect(-229, -14, 206, 48, 8);
-    p2CardsGfx.strokeRoundedRect(-229, -14, 206, 48, 8);
-
-    p2CardsGfx.fillStyle(0x2d1815, 0.94);
-    p2CardsGfx.lineStyle(2, 0xe46b56, 1);
-    p2CardsGfx.fillRoundedRect(23, -14, 206, 48, 8);
-    p2CardsGfx.strokeRoundedRect(23, -14, 206, 48, 8);
-
-    const p2Badge1Title = this.scene.add
-      .text(-126, 2, 'PLAYER 1', {
-        fontFamily,
-        fontSize: '16px',
-        fontStyle: 'bold',
-        color: '#8fc2f5',
-      })
-      .setOrigin(0.5, 0.5);
-    const p2Badge1Sub = this.scene.add
-      .text(-126, 20, 'NAVY TANK  •  LEFT', {
-        fontFamily,
-        fontSize: '11px',
-        fontStyle: 'bold',
-        color: '#b8d4f0',
-      })
-      .setOrigin(0.5, 0.5);
-
-    const p2Vs = this.scene.add
-      .text(0, 10, 'VS', {
-        fontFamily,
-        fontSize: '18px',
-        fontStyle: 'bold',
-        color: '#f2d084',
-      })
-      .setOrigin(0.5, 0.5);
-
-    const p2Badge2Title = this.scene.add
-      .text(126, 2, 'PLAYER 2', {
-        fontFamily,
-        fontSize: '16px',
-        fontStyle: 'bold',
-        color: '#ff9685',
-      })
-      .setOrigin(0.5, 0.5);
-    const p2Badge2Sub = this.scene.add
-      .text(126, 20, 'RED TANK  •  RIGHT', {
-        fontFamily,
-        fontSize: '11px',
-        fontStyle: 'bold',
-        color: '#f0beb6',
-      })
-      .setOrigin(0.5, 0.5);
-
-    const p2Desc = this.scene.add
-      .text(0, 52, 'Share this device & alternate turns  •  Timer pauses during handoff', {
-        fontFamily,
-        fontSize: '12px',
-        fontStyle: 'bold',
-        color: '#dfd2c2',
-      })
-      .setOrigin(0.5, 0.5);
-
-    this.p2ModeGroup.add([
-      p2Header,
-      p2CardsGfx,
-      p2Badge1Title,
-      p2Badge1Sub,
-      p2Vs,
-      p2Badge2Title,
-      p2Badge2Sub,
-      p2Desc,
-    ]);
-
-    this.titlePillsText = this.scene.add
-      .text(0, 88, 'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE', {
-        fontFamily,
-        fontSize: '13px',
-        fontStyle: 'bold',
-        color: '#e59f5c',
-      })
-      .setOrigin(0.5, 0.5);
-
-    this.startBtn = this.scene.add.container(0, 144);
-    this.startBtnBg = this.scene.add.graphics();
-    this.drawPrimaryBtn(this.startBtnBg, 236, 50, false);
-    this.startBtnText = this.scene.add
-      .text(0, 0, 'START BATTLE', {
-        fontFamily,
-        fontSize: '20px',
-        fontStyle: 'bold',
-        color: '#1b120c',
-      })
-      .setOrigin(0.5, 0.5);
-    this.startBtn.add([this.startBtnBg, this.startBtnText]);
-    this.startBtn
-      .setSize(236, 50)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => this.drawPrimaryBtn(this.startBtnBg, 236, 50, true))
-      .on('pointerout', () => this.drawPrimaryBtn(this.startBtnBg, 236, 50, false))
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onStartGame();
+    for (const m of modeDefs) {
+      const btn = this.el('button', 'choice-btn');
+      btn.type = 'button';
+      btn.append(this.el('span', 'choice-title', m.title), this.el('span', 'choice-sub', m.sub));
+      btn.addEventListener('pointerdown', (ev) => {
+        ev.stopPropagation();
+        this.setMode(m.id);
+        this.cb.onSelectMode(m.id);
       });
+      modeGrid.appendChild(btn);
+      this.modeButtons[m.id] = btn;
+    }
+    titleCard.appendChild(modeGrid);
 
-    this.titleOverlay.add([
-      this.titleCard,
-      this.titleHeading,
-      this.titleSub,
-      this.modeButtons['1p'].container,
-      this.modeButtons['2p'].container,
-      this.diffHeader,
-      this.diffButtons.recruit.container,
-      this.diffButtons.veteran.container,
-      this.diffButtons.ace.container,
-      this.diffDescText,
-      this.p2ModeGroup,
-      this.titlePillsText,
-      this.startBtn,
-    ]);
-    this.refreshModeButtons();
-    this.refreshDifficultyButtons();
+    this.diffSectionEl = this.el('div');
+    this.diffSectionEl.appendChild(this.el('div', 'modal-section-label', 'SELECT AI OPPONENT DIFFICULTY'));
+    const diffGrid = this.el('div', 'diff-grid');
+    this.diffButtons = {} as GameHud['diffButtons'];
+    for (const diff of ['recruit', 'veteran', 'ace'] as AiDifficulty[]) {
+      const info = DIFFICULTY_INFO[diff];
+      const btn = this.el('button', 'choice-btn');
+      btn.type = 'button';
+      btn.append(this.el('span', 'choice-title', info.label), this.el('span', 'choice-sub', info.sub));
+      btn.addEventListener('pointerdown', (ev) => {
+        ev.stopPropagation();
+        this.setDifficulty(diff);
+        this.cb.onSelectDifficulty(diff);
+      });
+      diffGrid.appendChild(btn);
+      this.diffButtons[diff] = btn;
+    }
+    this.diffDescEl = this.el('div', 'modal-desc', DIFFICULTY_INFO[this.selectedDifficulty].desc);
+    this.diffSectionEl.append(diffGrid, this.diffDescEl);
+    titleCard.appendChild(this.diffSectionEl);
+
+    this.p2SectionEl = this.el('div', 'hud-hidden');
+    this.p2SectionEl.appendChild(this.el('div', 'modal-section-label', 'LOCAL PASS-AND-PLAY MATCHUP'));
+    const p2Row = this.el('div', 'p2-matchup-row');
+    const p1Badge = this.el('div', 'p2-badge');
+    p1Badge.append(this.el('div', 'p2-badge-title', 'PLAYER 1'), this.el('div', 'p2-badge-sub', 'NAVY TANK  •  LEFT'));
+    const p2Vs = this.el('div', 'p2-vs', 'VS');
+    const p2Badge = this.el('div', 'p2-badge p2');
+    p2Badge.append(this.el('div', 'p2-badge-title', 'PLAYER 2'), this.el('div', 'p2-badge-sub', 'RED TANK  •  RIGHT'));
+    p2Row.append(p1Badge, p2Vs, p2Badge);
+    this.p2SectionEl.append(
+      p2Row,
+      this.el('div', 'modal-desc', 'Share this device & alternate turns  •  Timer pauses during handoff'),
+    );
+    titleCard.appendChild(this.p2SectionEl);
+
+    this.titleControlsLineEl = this.el(
+      'div',
+      'modal-controls-line',
+      'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE',
+    );
+    titleCard.appendChild(this.titleControlsLineEl);
+
+    const startBtn = this.el('button', 'primary-btn', 'START BATTLE');
+    startBtn.type = 'button';
+    startBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onStartGame();
+    });
+    titleCard.appendChild(startBtn);
+    this.titleBackdrop.appendChild(titleCard);
+
+    // === 2P TURN HANDOFF OVERLAY ===
+    this.handoffBackdrop = this.el('div', 'hud-modal-backdrop hud-hidden');
+    this.handoffCardEl = this.el('div', 'hud-modal-card compact handoff-p1');
+    this.handoffTurnSubEl = this.el('div', 'modal-sub', 'PASS & PLAY  •  TURN 1');
+    this.handoffHeadingEl = this.el('h2', 'modal-title', "PLAYER 1'S TURN");
+    this.handoffHeadingEl.style.marginTop = '10px';
+    this.handoffHeadingEl.style.fontSize = '32px';
+    this.handoffDescEl = this.el('div', 'modal-desc', 'Pass controls to Player 1 (Blue Tank)  •  Timer paused');
+    const handoffBtn = this.el('button', 'primary-btn', 'READY / START TURN');
+    handoffBtn.type = 'button';
+    handoffBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onConfirmHandoff();
+    });
+    this.handoffHintEl = this.el('div', 'modal-hint', 'PRESS SPACE OR ENTER TO BEGIN TURN');
+    this.handoffCardEl.append(
+      this.handoffTurnSubEl,
+      this.handoffHeadingEl,
+      this.handoffDescEl,
+      handoffBtn,
+      this.handoffHintEl,
+    );
+    this.handoffBackdrop.appendChild(this.handoffCardEl);
+
+    // === PAUSE OVERLAY ===
+    this.pauseBackdrop = this.el('div', 'hud-modal-backdrop pause-bg hud-hidden');
+    const pauseCard = this.el('div', 'hud-modal-card compact');
+    pauseCard.append(
+      this.el('h2', 'modal-title', 'PAUSED'),
+      this.el('div', 'modal-sub', 'BATTLE SUSPENDED  •  ESC OR P TO RESUME'),
+    );
+
+    const audioPanel = this.el('div', 'pause-audio-panel');
+
+    const bgmRow = this.el('div', 'volume-row');
+    const bgmHeader = this.el('div', 'volume-row-header');
+    const bgmLabel = this.el('label', 'volume-label', 'BGM VOLUME');
+    bgmLabel.htmlFor = 'pause-bgm-slider';
+    this.bgmVolumeValueEl = this.el('span', 'volume-value', '50%');
+    bgmHeader.append(bgmLabel, this.bgmVolumeValueEl);
+
+    this.bgmVolumeSlider = document.createElement('input');
+    this.bgmVolumeSlider.id = 'pause-bgm-slider';
+    this.bgmVolumeSlider.type = 'range';
+    this.bgmVolumeSlider.className = 'volume-slider';
+    this.bgmVolumeSlider.min = '0';
+    this.bgmVolumeSlider.max = '100';
+    this.bgmVolumeSlider.step = '1';
+    this.bgmVolumeSlider.value = '50';
+    this.bgmVolumeSlider.style.setProperty('--vol-pct', '50%');
+    this.bgmVolumeSlider.setAttribute('aria-label', 'BGM Volume');
+    this.bgmVolumeSlider.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    this.bgmVolumeSlider.addEventListener('input', (ev) => {
+      ev.stopPropagation();
+      const val01 = Number(this.bgmVolumeSlider.value) / 100;
+      this.cb.onSetBgmVolume(val01, false);
+    });
+    this.bgmVolumeSlider.addEventListener('change', (ev) => {
+      ev.stopPropagation();
+      const val01 = Number(this.bgmVolumeSlider.value) / 100;
+      this.cb.onSetBgmVolume(val01, true);
+    });
+    bgmRow.append(bgmHeader, this.bgmVolumeSlider);
+
+    const sfxRow = this.el('div', 'volume-row');
+    const sfxHeader = this.el('div', 'volume-row-header');
+    const sfxLabel = this.el('label', 'volume-label', 'SFX VOLUME');
+    sfxLabel.htmlFor = 'pause-sfx-slider';
+    this.sfxVolumeValueEl = this.el('span', 'volume-value', '100%');
+    sfxHeader.append(sfxLabel, this.sfxVolumeValueEl);
+
+    this.sfxVolumeSlider = document.createElement('input');
+    this.sfxVolumeSlider.id = 'pause-sfx-slider';
+    this.sfxVolumeSlider.type = 'range';
+    this.sfxVolumeSlider.className = 'volume-slider';
+    this.sfxVolumeSlider.min = '0';
+    this.sfxVolumeSlider.max = '100';
+    this.sfxVolumeSlider.step = '1';
+    this.sfxVolumeSlider.value = '100';
+    this.sfxVolumeSlider.style.setProperty('--vol-pct', '100%');
+    this.sfxVolumeSlider.setAttribute('aria-label', 'SFX Volume');
+    this.sfxVolumeSlider.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    this.sfxVolumeSlider.addEventListener('input', (ev) => {
+      ev.stopPropagation();
+      const val01 = Number(this.sfxVolumeSlider.value) / 100;
+      this.cb.onSetSfxVolume(val01, false);
+    });
+    this.sfxVolumeSlider.addEventListener('change', (ev) => {
+      ev.stopPropagation();
+      const val01 = Number(this.sfxVolumeSlider.value) / 100;
+      this.cb.onSetSfxVolume(val01, true);
+    });
+    sfxRow.append(sfxHeader, this.sfxVolumeSlider);
+
+    audioPanel.append(bgmRow, sfxRow);
+    pauseCard.appendChild(audioPanel);
+
+    const pauseBtns = this.el('div', 'modal-btn-stack');
+    const resumeBtn = this.el('button', 'primary-btn', 'RESUME');
+    resumeBtn.type = 'button';
+    resumeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onResumeGame();
+    });
+    const restartBtn = this.el('button', 'secondary-btn', 'RESTART MATCH');
+    restartBtn.type = 'button';
+    restartBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onRestartMatch();
+    });
+    const menuBtn = this.el('button', 'secondary-btn', 'MAIN MENU');
+    menuBtn.type = 'button';
+    menuBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onMainMenu();
+    });
+    pauseBtns.append(resumeBtn, restartBtn, menuBtn);
+    pauseCard.appendChild(pauseBtns);
+    this.pauseBackdrop.appendChild(pauseCard);
 
     // === GAME OVER OVERLAY ===
-    this.goBackdrop = this.scene.add.rectangle(0, 0, 1280, 720, 0x0f0b09, 0.58).setOrigin(0, 0).setDepth(209).setVisible(false);
-    this.gameOverOverlay = this.scene.add.container(0, 0).setDepth(210).setVisible(false);
-    this.goCard = this.scene.add.graphics();
-    this.goCard.fillStyle(0x1f1713, 0.94);
-    this.goCard.lineStyle(3, 0xc7803c, 1);
-    this.goCard.fillRoundedRect(-260, -128, 520, 256, 12);
-    this.goCard.strokeRoundedRect(-260, -128, 520, 256, 12);
+    this.goBackdrop = this.el('div', 'hud-modal-backdrop go-bg hud-hidden');
+    const goCard = this.el('div', 'hud-modal-card compact');
+    this.goTitleEl = this.el('h2', 'modal-title', 'VICTORY');
+    this.goSubtitleEl = this.el('div', 'modal-sub', 'ENEMY TANK SHATTERED INTO SCRAP');
+    this.goStatsEl = this.el('div', 'go-stats', '');
+    const goBtns = this.el('div', 'modal-btn-stack');
+    const playAgainBtn = this.el('button', 'primary-btn', 'PLAY AGAIN');
+    playAgainBtn.type = 'button';
+    playAgainBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onPlayAgain();
+    });
+    const goMenuBtn = this.el('button', 'secondary-btn', 'MAIN MENU');
+    goMenuBtn.type = 'button';
+    goMenuBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onMainMenu();
+    });
+    goBtns.append(playAgainBtn, goMenuBtn);
+    goCard.append(this.goTitleEl, this.goSubtitleEl, this.goStatsEl, goBtns);
+    this.goBackdrop.appendChild(goCard);
 
-    this.goTitle = this.scene.add
-      .text(0, -78, 'VICTORY', {
-        fontFamily,
-        fontSize: '44px',
-        fontStyle: 'bold',
-        color: '#f2d084',
-      })
-      .setOrigin(0.5, 0.5)
-      .setShadow(0, 4, 'rgba(0,0,0,0.85)', 6);
+    this.root.append(
+      this.topBar,
+      this.bottomBar,
+      this.flightPromptEl,
+      this.peekBtn,
+      this.titleBackdrop,
+      this.handoffBackdrop,
+      this.pauseBackdrop,
+      this.goBackdrop,
+    );
 
-    this.goSubtitle = this.scene.add
-      .text(0, -34, 'ENEMY TANK SHATTERED INTO SCRAP', {
-        fontFamily,
-        fontSize: '15px',
-        fontStyle: 'bold',
-        color: '#d4c8b8',
-      })
-      .setOrigin(0.5, 0.5);
-
-    this.goStatsText = this.scene.add
-      .text(0, 14, '', {
-        fontFamily,
-        fontSize: '15px',
-        color: '#f2e6d4',
-        align: 'center',
-        lineSpacing: 6,
-      })
-      .setOrigin(0.5, 0.5);
-
-    this.playAgainBtn = this.scene.add.container(0, 86);
-    this.playAgainBg = this.scene.add.graphics();
-    this.drawPrimaryBtn(this.playAgainBg, 220, 52, false);
-    this.playAgainText = this.scene.add
-      .text(0, 0, 'PLAY AGAIN', {
-        fontFamily,
-        fontSize: '20px',
-        fontStyle: 'bold',
-        color: '#1b120c',
-      })
-      .setOrigin(0.5, 0.5);
-    this.playAgainBtn.add([this.playAgainBg, this.playAgainText]);
-    this.playAgainBtn
-      .setSize(220, 52)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => this.drawPrimaryBtn(this.playAgainBg, 220, 52, true))
-      .on('pointerout', () => this.drawPrimaryBtn(this.playAgainBg, 220, 52, false))
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        this.cb.onPlayAgain();
-      });
-
-    this.gameOverOverlay.add([
-      this.goCard,
-      this.goTitle,
-      this.goSubtitle,
-      this.goStatsText,
-      this.playAgainBtn,
-    ]);
-
-    this.playerPlate.setScrollFactor(0, 0, true);
-    this.enemyPlate.setScrollFactor(0, 0, true);
-    this.turnBanner.setScrollFactor(0, 0, true);
-    this.windBadge.setScrollFactor(0, 0, true);
-    this.bgmMuteBtn.setScrollFactor(0, 0, true);
-    this.muteBtn.setScrollFactor(0, 0, true);
-    this.pauseBtn.setScrollFactor(0, 0, true);
-    this.controlBar.setScrollFactor(0, 0, true);
-    this.weaponBar.setScrollFactor(0, 0, true);
-    for (const wId of WEAPON_ORDER) {
-      this.weaponCards[wId].container.setScrollFactor(0, 0, true);
-    }
-    this.angleMinusBtn.setScrollFactor(0, 0, true);
-    this.anglePlusBtn.setScrollFactor(0, 0, true);
-    this.fireBtn.setScrollFactor(0, 0, true);
-    this.flightPrompt.setScrollFactor(0, 0, true);
-    this.handoffBackdrop.setScrollFactor(0, 0);
-    this.handoffOverlay.setScrollFactor(0, 0, true);
-    this.handoffReadyBtn.setScrollFactor(0, 0, true);
-    this.pauseBackdrop.setScrollFactor(0, 0);
-    this.pauseOverlay.setScrollFactor(0, 0, true);
-    this.pauseResumeBtn.setScrollFactor(0, 0, true);
-    this.pauseRestartBtn.setScrollFactor(0, 0, true);
-    this.pauseMenuBtn.setScrollFactor(0, 0, true);
-    this.titleBackdrop.setScrollFactor(0, 0);
-    this.titleOverlay.setScrollFactor(0, 0, true);
-    this.modeButtons['1p'].container.setScrollFactor(0, 0, true);
-    this.modeButtons['2p'].container.setScrollFactor(0, 0, true);
-    for (const d of diffs) {
-      this.diffButtons[d].container.setScrollFactor(0, 0, true);
-    }
-    this.startBtn.setScrollFactor(0, 0, true);
-    this.goBackdrop.setScrollFactor(0, 0);
-    this.gameOverOverlay.setScrollFactor(0, 0, true);
-    this.playAgainBtn.setScrollFactor(0, 0, true);
+    this.refreshModeButtons();
+    this.refreshDifficultyButtons();
+    this.refreshWeaponCards(false);
+    this.syncBgmButton(false);
+    this.syncMasterMuteButton(false);
+    this.syncPauseButton(false);
   }
 
   public setMode(mode: GameMode): void {
@@ -1151,8 +923,8 @@ export class GameHud {
   }
 
   public setMapName(mapName: string): void {
-    if (this.titleSub) {
-      this.titleSub.setText(`SECTOR: ${mapName}  •  SCRAP YARD TANK COMBAT`);
+    if (this.titleSubEl) {
+      this.titleSubEl.textContent = `SECTOR: ${mapName}  •  SCRAP YARD TANK COMBAT`;
     }
   }
 
@@ -1161,204 +933,148 @@ export class GameHud {
     this.refreshWeaponCards(locked);
   }
 
+  public setWeaponBarHidden(hidden: boolean): void {
+    this.weaponBarHidden = hidden;
+    this.refreshWeaponToggle();
+  }
+
+  public toggleWeaponBar(): void {
+    this.setWeaponBarHidden(!this.weaponBarHidden);
+  }
+
+  private refreshWeaponToggle(): void {
+    if (!this.weaponToggleBtn || !this.weaponBarEl) return;
+    const spec = WEAPONS[this.selectedWeapon];
+    const hidden = this.weaponBarHidden;
+
+    this.weaponBarEl.classList.toggle('hud-hidden', hidden);
+    this.weaponToggleBtn.classList.toggle('collapsed', hidden);
+    this.weaponToggleBtn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+    const actionText = hidden ? 'Show bullet types' : 'Hide bullet types';
+    this.weaponToggleBtn.setAttribute('aria-label', actionText);
+    this.weaponToggleBtn.title = actionText;
+
+    const iconSrc = WEAPON_ICON_SRC[this.selectedWeapon];
+    if (this.weaponToggleIconEl.getAttribute('src') !== iconSrc) {
+      this.weaponToggleIconEl.src = iconSrc;
+    }
+    this.weaponToggleTagEl.textContent = spec.shortTag;
+    this.weaponToggleTagEl.style.color = spec.colorHex;
+    this.weaponToggleLabelEl.textContent = hidden ? 'SHELLS' : 'HIDE';
+    this.weaponToggleChevronEl.innerHTML = hidden ? SVG_ARROW_UP : SVG_ARROW_DOWN;
+    this.weaponToggleBtn.style.borderColor = hidden ? spec.colorHex : '#7c6047';
+  }
+
   private refreshWeaponCards(locked: boolean): void {
-    if (!this.weaponCards) return;
     for (const wId of WEAPON_ORDER) {
       const card = this.weaponCards[wId];
       const spec = WEAPONS[wId];
       const active = wId === this.selectedWeapon;
 
-      card.bg.clear();
-      card.bg.fillStyle(active ? 0x2f241c : 0x1a1410, active ? 0.96 : 0.88);
-      card.bg.lineStyle(active ? 2.5 : 1.5, active ? spec.colorNum : 0x5c4a3c, locked && !active ? 0.5 : 1);
-      card.bg.fillRoundedRect(-69, -21, 138, 42, 7);
-      card.bg.strokeRoundedRect(-69, -21, 138, 42, 7);
-
-      if (active) {
-        card.bg.fillStyle(spec.colorNum, 0.16);
-        card.bg.fillRoundedRect(-67, -19, 134, 38, 6);
-      }
-
-      card.keyBadge.setColor(active ? spec.colorHex : '#8d7d70');
-      card.nameText.setColor(active ? '#fff3dc' : '#cfc2b2');
-      card.subText.setColor(active ? spec.colorHex : '#8e8073');
-      card.container.setAlpha(locked && !active ? 0.55 : 1);
+      card.btn.classList.toggle('active', active);
+      card.btn.classList.toggle('locked', locked && !active);
+      card.btn.style.borderColor = active ? spec.colorHex : '#5c4a3c';
+      card.btn.style.background = active
+        ? `linear-gradient(180deg, ${spec.colorHex}26 0%, rgba(47, 36, 28, 0.96) 100%)`
+        : 'rgba(26, 20, 16, 0.92)';
+      card.keyEl.style.color = active ? spec.colorHex : '#8d7d70';
+      card.subEl.style.color = active ? spec.colorHex : '#8e8073';
     }
+    this.refreshWeaponToggle();
   }
 
   private refreshModeButtons(): void {
-    if (!this.modeButtons) return;
     const is2p = this.selectedMode === '2p';
-    const modeDefs: { id: GameMode; accent: number }[] = [
-      { id: '1p', accent: 0xe09f3e },
-      { id: '2p', accent: 0x5b9fe3 },
-    ];
-    for (const m of modeDefs) {
-      const btn = this.modeButtons[m.id];
-      const active = m.id === this.selectedMode;
-      btn.bg.clear();
-      btn.bg.fillStyle(active ? m.accent : 0x2a211b, active ? 0.95 : 0.9);
-      btn.bg.lineStyle(2, active ? 0xffe4a0 : 0x6f5b4a, 1);
-      btn.bg.fillRoundedRect(-124, -22, 248, 44, 8);
-      btn.bg.strokeRoundedRect(-124, -22, 248, 44, 8);
-      btn.label.setColor(active ? '#18110b' : '#f2e6d4');
-      btn.sub.setColor(active ? '#2c1d12' : '#9c8c7e');
+    const colors: Record<GameMode, string> = { '1p': '#e09f3e', '2p': '#5b9fe3' };
+    for (const id of ['1p', '2p'] as GameMode[]) {
+      const btn = this.modeButtons[id];
+      const active = id === this.selectedMode;
+      btn.classList.toggle('selected', active);
+      btn.style.background = active ? colors[id] : 'rgba(42, 33, 27, 0.92)';
     }
-
-    this.diffHeader.setVisible(!is2p);
-    this.diffDescText.setVisible(!is2p);
-    for (const d of ['recruit', 'veteran', 'ace'] as AiDifficulty[]) {
-      this.diffButtons[d].container.setVisible(!is2p);
-    }
-    this.p2ModeGroup.setVisible(is2p);
+    this.diffSectionEl.classList.toggle('hud-hidden', is2p);
+    this.p2SectionEl.classList.toggle('hud-hidden', !is2p);
   }
 
   private refreshDifficultyButtons(): void {
-    if (!this.diffButtons) return;
-    const diffs: AiDifficulty[] = ['recruit', 'veteran', 'ace'];
-    for (const d of diffs) {
+    for (const d of ['recruit', 'veteran', 'ace'] as AiDifficulty[]) {
       const btn = this.diffButtons[d];
-      const info = DIFFICULTY_INFO[d];
       const active = d === this.selectedDifficulty;
-      btn.bg.clear();
-      btn.bg.fillStyle(active ? info.color : 0x2a211b, active ? 0.95 : 0.9);
-      btn.bg.lineStyle(2, active ? 0xffe4a0 : 0x6f5b4a, 1);
-      btn.bg.fillRoundedRect(-78, -24, 156, 48, 8);
-      btn.bg.strokeRoundedRect(-78, -24, 156, 48, 8);
-      btn.label.setColor(active ? '#18110b' : '#f2e6d4');
-      btn.sub.setColor(active ? '#2c1d12' : '#9c8c7e');
+      btn.classList.toggle('selected', active);
+      btn.style.background = active ? DIFFICULTY_INFO[d].colorHex : 'rgba(42, 33, 27, 0.92)';
     }
-    this.diffDescText.setText(DIFFICULTY_INFO[this.selectedDifficulty].desc);
+    this.diffDescEl.textContent = DIFFICULTY_INFO[this.selectedDifficulty].desc;
   }
 
   private syncPlateTitles(): void {
-    if (!this.playerTitleText || !this.enemyTitleText) return;
     if (this.selectedMode === '2p') {
-      this.playerTitleText.setText('PLAYER 1');
-      this.enemyTitleText.setText('PLAYER 2');
+      this.playerTitleEl.textContent = 'PLAYER 1';
+      this.enemyTitleEl.textContent = 'PLAYER 2';
     } else {
-      this.playerTitleText.setText('YOU  •  IRON VANGUARD');
-      this.enemyTitleText.setText(`AI  •  ${DIFFICULTY_INFO[this.selectedDifficulty].label}`);
+      this.playerTitleEl.textContent = 'YOU  •  IRON VANGUARD';
+      this.enemyTitleEl.textContent = `AI  •  ${DIFFICULTY_INFO[this.selectedDifficulty].label}`;
     }
-  }
-
-  private drawHandoffCard(owner: 'player' | 'enemy'): void {
-    if (!this.handoffCard) return;
-    const borderColor = owner === 'player' ? 0x5b9fe3 : 0xe46b56;
-    this.handoffCard.clear();
-    this.handoffCard.fillStyle(0x1f1713, 0.96);
-    this.handoffCard.lineStyle(3, borderColor, 1);
-    this.handoffCard.fillRoundedRect(-236, -120, 472, 240, 12);
-    this.handoffCard.strokeRoundedRect(-236, -120, 472, 240, 12);
-    this.handoffCard.lineStyle(1.5, 0x6f5b4a, 0.65);
-    this.handoffCard.strokeRoundedRect(-228, -112, 456, 224, 9);
-  }
-
-  private makeSmallBtn(x: number, y: number, label: string, onClick: () => void): Phaser.GameObjects.Container {
-    const c = this.scene.add.container(x, y);
-    const bg = this.scene.add.graphics();
-    bg.fillStyle(0x3a2f28, 1);
-    bg.lineStyle(2, 0x8f7458, 1);
-    bg.fillRoundedRect(-14, -14, 28, 28, 5);
-    bg.strokeRoundedRect(-14, -14, 28, 28, 5);
-    const txt = this.scene.add
-      .text(0, -1, label, {
-        fontFamily: '"ChakraPetch", sans-serif',
-        fontSize: '18px',
-        fontStyle: 'bold',
-        color: '#f2e6d4',
-      })
-      .setOrigin(0.5, 0.5);
-    c.add([bg, txt]);
-    c.setSize(28, 28)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerdown', (_p: Phaser.Input.Pointer, _lx: number, _ly: number, event: Phaser.Types.Input.EventData) => {
-        event?.stopPropagation?.();
-        onClick();
-      });
-    return c;
-  }
-
-  private drawTopHudBtn(g: Phaser.GameObjects.Graphics, w: number, h: number, borderColor: number, fillColor = 0x211a16): void {
-    g.clear();
-    g.fillStyle(fillColor, 0.9);
-    g.lineStyle(2, borderColor, 1);
-    g.fillRoundedRect(-w / 2, -h / 2, w, h, 6);
-    g.strokeRoundedRect(-w / 2, -h / 2, w, h, 6);
   }
 
   private syncBgmButton(bgmMuted: boolean): void {
     if (this.lastBgmMutedState === bgmMuted) return;
     this.lastBgmMutedState = bgmMuted;
-    this.bgmMuteLabel.setText(bgmMuted ? 'BGM OFF' : 'BGM ON');
-    this.bgmMuteLabel.setColor(bgmMuted ? '#d8705e' : '#f6d478');
-    this.drawTopHudBtn(this.bgmMuteBg, 76, 32, bgmMuted ? 0x8c4a3e : 0x8a6d4b);
+    this.bgmMuteBtn.textContent = bgmMuted ? 'BGM OFF' : 'BGM ON';
+    this.bgmMuteBtn.classList.toggle('bgm-on', !bgmMuted);
+    this.bgmMuteBtn.classList.toggle('muted', bgmMuted);
+  }
+
+  private syncMasterMuteButton(muted: boolean): void {
+    if (this.lastMasterMutedState === muted) return;
+    this.lastMasterMutedState = muted;
+    this.muteBtn.textContent = muted ? 'MUTED' : 'SFX ON';
+    this.muteBtn.classList.toggle('muted', muted);
   }
 
   private syncPauseButton(paused: boolean): void {
     if (this.lastPausedState === paused) return;
     this.lastPausedState = paused;
-    this.pauseLabel.setText(paused ? 'RESUME' : 'PAUSE');
-    this.pauseLabel.setColor(paused ? '#f6d478' : '#e8dccb');
-    this.drawTopHudBtn(this.pauseBg, 72, 32, paused ? 0xe09f3e : 0x6f5b4a, paused ? 0x2b2018 : 0x211a16);
+    this.pauseBtn.textContent = paused ? 'RESUME' : 'PAUSE';
+    this.pauseBtn.classList.toggle('paused-active', paused);
   }
 
-  private drawPrimaryBtn(g: Phaser.GameObjects.Graphics, w: number, h: number, hover: boolean): void {
-    g.clear();
-    g.fillStyle(hover ? 0xf6c358 : 0xe09f3e, 1);
-    g.lineStyle(3, 0x261910, 1);
-    g.fillRoundedRect(-w / 2, -h / 2, w, h, 8);
-    g.strokeRoundedRect(-w / 2, -h / 2, w, h, 8);
-    g.lineStyle(2, hover ? 0xffe4a0 : 0xf4c472, 0.7);
-    g.strokeRoundedRect(-w / 2 + 3, -h / 2 + 3, w - 6, h - 6, 6);
+  private syncVolumeSliders(
+    bgmVolume: number,
+    sfxVolume: number,
+    bgmMuted: boolean,
+    masterMuted: boolean,
+  ): void {
+    const bgmPct = Math.round(Phaser.Math.Clamp(bgmVolume, 0, 1) * 100);
+    const bgmIsMuted = bgmMuted || masterMuted;
+    const bgmKey = `${bgmPct}:${bgmIsMuted ? '1' : '0'}`;
+    if (this.lastBgmSliderKey !== bgmKey) {
+      this.lastBgmSliderKey = bgmKey;
+      this.bgmVolumeSlider.value = String(bgmPct);
+      this.bgmVolumeSlider.style.setProperty('--vol-pct', `${bgmPct}%`);
+      this.bgmVolumeSlider.classList.toggle('is-muted', bgmIsMuted);
+      this.bgmVolumeValueEl.textContent = bgmIsMuted ? `${bgmPct}% • MUTED` : `${bgmPct}%`;
+      this.bgmVolumeValueEl.classList.toggle('muted-val', bgmIsMuted);
+    }
+
+    const sfxPct = Math.round(Phaser.Math.Clamp(sfxVolume, 0, 1) * 100);
+    const sfxKey = `${sfxPct}:${masterMuted ? '1' : '0'}`;
+    if (this.lastSfxSliderKey !== sfxKey) {
+      this.lastSfxSliderKey = sfxKey;
+      this.sfxVolumeSlider.value = String(sfxPct);
+      this.sfxVolumeSlider.style.setProperty('--vol-pct', `${sfxPct}%`);
+      this.sfxVolumeSlider.classList.toggle('is-muted', masterMuted);
+      this.sfxVolumeValueEl.textContent = masterMuted ? `${sfxPct}% • MUTED` : `${sfxPct}%`;
+      this.sfxVolumeValueEl.classList.toggle('muted-val', masterMuted);
+    }
   }
 
-  private drawSecondaryBtn(g: Phaser.GameObjects.Graphics, w: number, h: number, hover: boolean): void {
-    g.clear();
-    g.fillStyle(hover ? 0x3a2e25 : 0x2a211b, 0.96);
-    g.lineStyle(2, hover ? 0xe09f3e : 0x7c6450, 1);
-    g.fillRoundedRect(-w / 2, -h / 2, w, h, 7);
-    g.strokeRoundedRect(-w / 2, -h / 2, w, h, 7);
-  }
-
-  private drawFireBtn(charging: boolean): void {
-    this.fireBtnBg.clear();
-    this.fireBtnBg.fillStyle(charging ? 0xff7043 : 0xe59c38, 1);
-    this.fireBtnBg.lineStyle(2, 0x261a12, 1);
-    this.fireBtnBg.fillRoundedRect(-67, -22, 134, 44, 7);
-    this.fireBtnBg.strokeRoundedRect(-67, -22, 134, 44, 7);
-  }
-
-  private drawPlateBg(g: Phaser.GameObjects.Graphics, w: number, h: number, borderColor: number): void {
-    g.clear();
-    g.fillStyle(0x1a1512, 0.88);
-    g.lineStyle(2, borderColor, 1);
-    g.fillRoundedRect(0, 0, w, h, 8);
-    g.strokeRoundedRect(0, 0, w, h, 8);
-  }
-
-  private drawTurnBannerBox(borderColor: number): void {
-    this.turnBannerBg.clear();
-    this.turnBannerBg.fillStyle(0x1c1612, 0.88);
-    this.turnBannerBg.lineStyle(2, borderColor, 1);
-    this.turnBannerBg.fillRoundedRect(-124, -28, 248, 60, 8);
-    this.turnBannerBg.strokeRoundedRect(-124, -28, 248, 60, 8);
-  }
-
-  private drawWindIndicator(wind: WindState): void {
+  private renderWindIndicator(wind: WindState): void {
     const key = `${wind.direction}:${wind.speedMph}`;
     if (key === this.lastRenderedWindKey) return;
     this.lastRenderedWindKey = key;
 
     const absMph = wind.speedMph;
     const isCalm = wind.direction === 'calm' || absMph === 0;
-    const colorNum = isCalm
-      ? 0x9c8c7e
-      : absMph < 9
-        ? 0xa9cb62
-        : absMph < 17
-          ? 0xf6d478
-          : 0xff7043;
     const colorHex = isCalm
       ? '#b8a99a'
       : absMph < 9
@@ -1367,149 +1083,71 @@ export class GameHud {
           ? '#f6d478'
           : '#ff825c';
 
-    this.windBadgeBg.clear();
-    this.windBadgeBg.fillStyle(0x1c1612, 0.9);
-    this.windBadgeBg.lineStyle(2, isCalm ? 0x5c4f42 : colorNum, 0.95);
-    this.windBadgeBg.fillRoundedRect(-108, -14, 216, 28, 7);
-    this.windBadgeBg.strokeRoundedRect(-108, -14, 216, 28, 7);
+    this.windBadgeEl.style.borderColor = isCalm ? '#5c4f42' : colorHex;
+    this.windSpeedEl.style.color = colorHex;
 
-    this.windArrowGfx.clear();
     if (isCalm) {
-      this.windArrowGfx.lineStyle(2.5, 0x9c8c7e, 0.9);
-      this.windArrowGfx.beginPath();
-      this.windArrowGfx.moveTo(-18, 0);
-      this.windArrowGfx.lineTo(14, 0);
-      this.windArrowGfx.strokePath();
-      this.windArrowGfx.fillStyle(0x9c8c7e, 1);
-      this.windArrowGfx.fillCircle(-2, 0, 3.5);
-      this.windSpeedText.setText('CALM').setColor('#b8a99a');
+      this.windSpeedEl.textContent = 'CALM';
+      this.windArrowEl.innerHTML =
+        '<svg viewBox="0 0 80 18" width="76" height="16" aria-hidden="true">' +
+        '<line x1="22" y1="9" x2="58" y2="9" stroke="#9c8c7e" stroke-width="2.5" stroke-linecap="round"/>' +
+        '<circle cx="40" cy="9" r="3.5" fill="#9c8c7e"/>' +
+        '</svg>';
     } else {
+      this.windSpeedEl.textContent = `${absMph} MPH`;
       const dir = wind.direction === 'right' ? 1 : -1;
       const strength01 = Phaser.Math.Clamp(absMph / 24, 0.25, 1);
-      const halfLen = 14 + Math.round(strength01 * 20); // 19..34 px half-span -> 38..68 px arrow
-      const centerX = -6;
-      const tailX = centerX - dir * halfLen;
-      const tipX = centerX + dir * halfLen;
+      const halfLen = 14 + Math.round(strength01 * 20);
+      const cx = 40;
+      const tailX = cx - dir * halfLen;
+      const tipX = cx + dir * halfLen;
+      const shaftEndX = tipX - dir * 5;
+      const headBaseX = tipX - dir * 11;
+      const chevron =
+        absMph >= 12
+          ? `<polyline points="${tailX + dir * 4},5 ${tailX + dir * 8},9 ${tailX + dir * 4},13" fill="none" stroke="${colorHex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
+          : '';
+      this.windArrowEl.innerHTML =
+        `<svg viewBox="0 0 80 18" width="76" height="16" aria-hidden="true">` +
+        `<line x1="${tailX}" y1="9" x2="${shaftEndX}" y2="9" stroke="#100c09" stroke-width="5" stroke-linecap="round"/>` +
+        `<line x1="${tailX}" y1="9" x2="${shaftEndX}" y2="9" stroke="${colorHex}" stroke-width="3" stroke-linecap="round"/>` +
+        `<polygon points="${tipX},9 ${headBaseX},3 ${headBaseX},15" fill="${colorHex}"/>` +
+        chevron +
+        `</svg>`;
+    }
+  }
 
-      // Dark outline behind arrow for high contrast
-      this.windArrowGfx.lineStyle(5, 0x100c09, 0.85);
-      this.windArrowGfx.beginPath();
-      this.windArrowGfx.moveTo(tailX, 0);
-      this.windArrowGfx.lineTo(tipX - dir * 5, 0);
-      this.windArrowGfx.strokePath();
+  private renderWeatherIndicator(weather: WeatherState): void {
+    const key = `${weather.acidRainActive ? '1' : '0'}:${weather.acidRainRoundsLeft}`;
+    if (key === this.lastRenderedWeatherKey) return;
+    this.lastRenderedWeatherKey = key;
 
-      // Colored shaft
-      this.windArrowGfx.lineStyle(3, colorNum, 1);
-      this.windArrowGfx.beginPath();
-      this.windArrowGfx.moveTo(tailX, 0);
-      this.windArrowGfx.lineTo(tipX - dir * 5, 0);
-      this.windArrowGfx.strokePath();
-
-      // Crisp triangular arrowhead
-      this.windArrowGfx.fillStyle(colorNum, 1);
-      this.windArrowGfx.fillTriangle(
-        tipX,
-        0,
-        tipX - dir * 11,
-        -6,
-        tipX - dir * 11,
-        6,
-      );
-
-      // Speed chevron ticks on tail for strong wind
-      if (absMph >= 12) {
-        this.windArrowGfx.lineStyle(2, colorNum, 0.85);
-        this.windArrowGfx.beginPath();
-        this.windArrowGfx.moveTo(tailX + dir * 4, -4);
-        this.windArrowGfx.lineTo(tailX + dir * 8, 0);
-        this.windArrowGfx.lineTo(tailX + dir * 4, 4);
-        this.windArrowGfx.strokePath();
-      }
-
-      this.windSpeedText.setText(`${absMph} MPH`).setColor(colorHex);
+    const active = weather.acidRainActive && weather.acidRainRoundsLeft > 0;
+    this.weatherBadgeEl.classList.toggle('hud-hidden', !active);
+    if (active) {
+      this.weatherRoundsEl.textContent =
+        weather.acidRainRoundsLeft === 1 ? '1 RND' : `${weather.acidRainRoundsLeft} RNDS`;
     }
   }
 
   public layout(viewW: number, viewH: number): void {
-    const pad = Math.max(12, Math.min(20, Math.round(viewW * 0.018)));
-    const compact = viewW < 900 || viewH < 480;
+    const coarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    const mobileViewport = viewH <= 460 || viewW <= 680;
+    this.isTouchLayout = this.seenTouchPointer || coarsePointer || mobileViewport;
+    this.root.classList.toggle('is-touch', this.isTouchLayout);
 
-    const playerScale = viewW < 420 ? 0.66 : viewW < 640 ? 0.74 : compact ? 0.82 : 1;
-    this.playerPlate.setPosition(pad, pad);
-    this.playerPlate.setScale(playerScale);
-
-    const plateW = 216;
-    const bgmW = 76;
-    const muteW = 68;
-    const pauseW = 72;
-    const btnGap = 6;
-    const clusterW = bgmW + btnGap + muteW + btnGap + pauseW;
-
-    const btnScale = viewW < 420 ? 0.76 : viewW < 640 ? 0.84 : viewW < 760 ? 0.82 : compact ? 0.9 : 1;
-    const btnY = pad + Math.round(16 * btnScale);
-
-    this.pauseBtn.setScale(btnScale).setPosition(viewW - pad - (pauseW * 0.5) * btnScale, btnY);
-    this.muteBtn.setScale(btnScale).setPosition(viewW - pad - (pauseW + btnGap + muteW * 0.5) * btnScale, btnY);
-    this.bgmMuteBtn
-      .setScale(btnScale)
-      .setPosition(viewW - pad - (pauseW + btnGap + muteW + btnGap + bgmW * 0.5) * btnScale, btnY);
-
-    if (this.lastBgmMutedState === null) {
-      this.syncBgmButton(false);
-    }
-    if (this.lastPausedState === null) {
-      this.syncPauseButton(false);
-    }
-    if (this.lastMasterMutedState === null) {
-      this.lastMasterMutedState = false;
-      this.drawTopHudBtn(this.muteBg, muteW, 32, 0x6f5b4a);
-    }
-
-    const scaleE = viewW < 420 ? 0.66 : viewW < 640 ? 0.74 : compact ? 0.82 : 1;
-    if (viewW < 640) {
-      const btnRowBottom = pad + Math.round(32 * btnScale);
-      this.enemyPlate.setPosition(viewW - pad - plateW * scaleE, btnRowBottom + 6);
-      const bannerY = btnRowBottom + Math.round(54 * scaleE) + 34;
-      this.turnBanner.setPosition(viewW * 0.5, bannerY);
-      this.turnBanner.setScale(0.84);
-      this.windBadge.setPosition(viewW * 0.5, bannerY + 42);
-      this.windBadge.setScale(0.84);
-    } else if (viewW < 1200) {
-      const btnRowBottom = pad + Math.round(32 * btnScale);
-      this.enemyPlate.setPosition(viewW - pad - plateW * scaleE, btnRowBottom + 8);
-      const bannerScale = compact ? 0.82 : 0.92;
-      const bannerY = pad + Math.round(29 * bannerScale);
-      this.turnBanner.setPosition(viewW * 0.5, bannerY);
-      this.turnBanner.setScale(bannerScale);
-      this.windBadge.setPosition(viewW * 0.5, bannerY + Math.round(48 * bannerScale));
-      this.windBadge.setScale(bannerScale);
+    if (this.isTouchLayout) {
+      this.titleControlsLineEl.textContent = 'LEFT: DRIVE   •   RIGHT: AIM   •   CENTER: SHELL & HOLD FIRE';
+      this.flightPromptEl.textContent = 'TAP SCREEN TO SPLIT SHELL!';
+      this.handoffHintEl.textContent = 'TAP READY TO BEGIN TURN';
     } else {
-      this.enemyPlate.setPosition(viewW - pad - clusterW * btnScale - 10 - plateW * scaleE, pad);
-      const bannerY = pad + 29;
-      this.turnBanner.setPosition(viewW * 0.5, bannerY);
-      this.turnBanner.setScale(1);
-      this.windBadge.setPosition(viewW * 0.5, bannerY + 50);
-      this.windBadge.setScale(1);
+      this.titleControlsLineEl.textContent = 'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE';
+      this.flightPromptEl.textContent = 'PRESS SPACE OR CLICK TO SPLIT SHELL!';
+      this.handoffHintEl.textContent = 'PRESS SPACE OR ENTER TO BEGIN TURN';
     }
-    this.enemyPlate.setScale(scaleE);
-
-    const barScale = Phaser.Math.Clamp(Math.min((viewW - 20) / 576, viewH / 460), 0.56, 1);
-    this.controlBar.setScale(barScale);
-    this.controlBar.setPosition(viewW * 0.5, viewH - Math.round(58 * barScale) - 10);
-
-    this.flightPrompt.setScale(barScale);
-    this.flightPrompt.setPosition(viewW * 0.5, viewH - Math.round(34 * barScale) - 10);
-
-    this.handoffBackdrop.setSize(viewW, viewH);
-    this.pauseBackdrop.setSize(viewW, viewH);
-    this.titleBackdrop.setSize(viewW, viewH);
-    this.goBackdrop.setSize(viewW, viewH);
-
-    const modalScale = Phaser.Math.Clamp(Math.min(viewW / 680, viewH / 460), 0.58, 1);
-    this.handoffOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
-    this.pauseOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
-    this.titleOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
-    this.gameOverOverlay.setPosition(viewW * 0.5, viewH * 0.5).setScale(modalScale);
   }
 
   public setLastShotPower(power01: number | null): void {
@@ -1530,12 +1168,17 @@ export class GameHud {
     isCharging: boolean,
     stats: MatchStats,
     wind: WindState,
+    weather: WeatherState,
     difficulty: AiDifficulty,
     selectedWeapon: ShellType,
     aiWeapon: ShellType,
     showSplitHint: boolean,
     paused: boolean,
     bgmMuted: boolean,
+    muted: boolean,
+    bgmVolume: number,
+    sfxVolume: number,
+    peekState: { visible: boolean; side: 'left' | 'right'; active: boolean },
   ): void {
     if (this.selectedMode !== gameMode) {
       this.setMode(gameMode);
@@ -1553,98 +1196,125 @@ export class GameHud {
     const showPlay = screen !== 'title';
     const showPaused = screen === 'playing' && paused;
     const showHandoff = screen === 'playing' && phase === 'turn_handoff' && !paused;
+    const showControlBar = screen === 'playing' && phase === 'player_aim' && !paused;
+    const showFlightPrompt = screen === 'playing' && phase === 'player_projectile' && showSplitHint && !paused;
 
-    this.titleBackdrop.setVisible(showTitle);
-    this.titleOverlay.setVisible(showTitle);
-    this.goBackdrop.setVisible(showGo);
-    this.gameOverOverlay.setVisible(showGo);
-    this.handoffBackdrop.setVisible(showHandoff);
-    this.handoffOverlay.setVisible(showHandoff);
-    this.pauseBackdrop.setVisible(showPaused);
-    this.pauseOverlay.setVisible(showPaused);
-    this.playerPlate.setVisible(showPlay);
-    this.enemyPlate.setVisible(showPlay);
-    this.turnBanner.setVisible(showPlay);
-    this.windBadge.setVisible(showPlay);
-    this.bgmMuteBtn.setVisible(showPlay);
-    this.muteBtn.setVisible(showPlay);
-    this.pauseBtn.setVisible(screen === 'playing');
-    this.controlBar.setVisible(screen === 'playing' && phase === 'player_aim' && !paused);
-    this.flightPrompt.setVisible(screen === 'playing' && phase === 'player_projectile' && showSplitHint && !paused);
+    if (!showControlBar && (this.activeMoveDir !== 0 || this.activeAimDir !== 0 || this.activePeekPointerId !== null)) {
+      this.releaseAllHeldInputs();
+    }
+
+    this.titleBackdrop.classList.toggle('hud-hidden', !showTitle);
+    this.goBackdrop.classList.toggle('hud-hidden', !showGo);
+    this.handoffBackdrop.classList.toggle('hud-hidden', !showHandoff);
+    this.pauseBackdrop.classList.toggle('hud-hidden', !showPaused);
+    this.topBar.classList.toggle('hud-hidden', !showPlay);
+    this.pauseBtn.classList.toggle('hud-hidden', screen !== 'playing');
+    this.bottomBar.classList.toggle('hud-hidden', !showControlBar);
+    this.flightPromptEl.classList.toggle('hud-hidden', !showFlightPrompt);
+
+    if (this.lastPeekVisible !== peekState.visible) {
+      this.lastPeekVisible = peekState.visible;
+      this.peekBtn.classList.toggle('hud-hidden', !peekState.visible);
+    }
+    if (peekState.visible) {
+      if (this.lastPeekSide !== peekState.side) {
+        this.lastPeekSide = peekState.side;
+        this.peekBtn.classList.toggle('peek-right', peekState.side === 'right');
+        this.peekBtn.classList.toggle('peek-left', peekState.side === 'left');
+        this.peekBtn.innerHTML = peekState.side === 'right' ? SVG_ARROW_RIGHT : SVG_ARROW_LEFT;
+        this.peekBtn.setAttribute(
+          'aria-label',
+          peekState.side === 'right' ? 'Peek at enemy to the right' : 'Peek at enemy to the left',
+        );
+      }
+      if (this.lastPeekActive !== peekState.active) {
+        this.lastPeekActive = peekState.active;
+        this.peekBtn.classList.toggle('peeking', peekState.active);
+      }
+    } else if (this.lastPeekActive) {
+      this.lastPeekActive = false;
+      this.peekBtn.classList.remove('peeking');
+    }
 
     this.syncBgmButton(bgmMuted);
+    this.syncMasterMuteButton(muted);
     this.syncPauseButton(paused);
+    this.syncVolumeSliders(bgmVolume, sfxVolume, bgmMuted, muted);
 
     if (showHandoff) {
       if (this.lastHandoffOwner !== activePlayer) {
         this.lastHandoffOwner = activePlayer;
-        this.drawHandoffCard(activePlayer);
+        this.handoffCardEl.classList.toggle('handoff-p1', activePlayer === 'player');
+        this.handoffCardEl.classList.toggle('handoff-p2', activePlayer === 'enemy');
       }
       const isP1 = activePlayer === 'player';
-      this.handoffTurnSub.setText(`PASS & PLAY  •  TURN ${turnNumber}`);
-      this.handoffHeading
-        .setText(isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN")
-        .setColor(isP1 ? '#8fc2f5' : '#ff9685');
-      this.handoffDesc.setText(
-        isP1
-          ? 'Pass controls to Player 1 (Blue Tank)  •  Timer paused'
-          : 'Pass controls to Player 2 (Red Tank)  •  Timer paused',
-      );
+      this.handoffTurnSubEl.textContent = `PASS & PLAY  •  TURN ${turnNumber}`;
+      this.handoffHeadingEl.textContent = isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN";
+      this.handoffHeadingEl.style.color = isP1 ? '#8fc2f5' : '#ff9685';
+      this.handoffDescEl.textContent = isP1
+        ? 'Pass controls to Player 1 (Blue Tank)  •  Timer paused'
+        : 'Pass controls to Player 2 (Red Tank)  •  Timer paused';
     }
 
     if (showPlay) {
       const pHpRatio = Phaser.Math.Clamp(player.hp / player.maxHp, 0, 1);
-      this.playerHpFill.setFillStyle(pHpRatio > 0.35 ? 0x3a82c9 : 0xd94836);
-      this.playerHpFill.setScale(pHpRatio, 1);
-      this.playerHpText.setText(`${Math.ceil(player.hp)} / ${player.maxHp}`);
+      const pHpStr = `${Math.ceil(player.hp)} / ${player.maxHp}`;
+      if (this.lastPlayerHpStr !== pHpStr) {
+        this.lastPlayerHpStr = pHpStr;
+        this.playerHpTextEl.textContent = pHpStr;
+      }
+      this.playerHpFillEl.style.width = `${(pHpRatio * 100).toFixed(1)}%`;
+      this.playerHpFillEl.classList.toggle('low', pHpRatio <= 0.35);
 
       const eHpRatio = Phaser.Math.Clamp(enemy.hp / enemy.maxHp, 0, 1);
-      this.enemyHpFill.setScale(eHpRatio, 1);
-      this.enemyHpText.setText(`${Math.ceil(enemy.hp)} / ${enemy.maxHp}`);
+      const eHpStr = `${Math.ceil(enemy.hp)} / ${enemy.maxHp}`;
+      if (this.lastEnemyHpStr !== eHpStr) {
+        this.lastEnemyHpStr = eHpStr;
+        this.enemyHpTextEl.textContent = eHpStr;
+      }
+      this.enemyHpFillEl.style.width = `${(eHpRatio * 100).toFixed(1)}%`;
     }
 
     if (showGo) {
       if (stats.mode === '2p') {
         const p1Won = stats.winner === 'player';
-        this.goTitle.setFontSize(38).setText(p1Won ? 'PLAYER 1 VICTORY' : 'PLAYER 2 VICTORY').setColor('#f2d084');
-        this.goSubtitle
-          .setText(p1Won ? 'PLAYER 2 TANK SHATTERED INTO SCRAP' : 'PLAYER 1 TANK SHATTERED INTO SCRAP')
-          .setColor(p1Won ? '#8fc2f5' : '#ff9685');
-        this.goStatsText.setText(
+        this.goTitleEl.textContent = p1Won ? 'PLAYER 1 VICTORY' : 'PLAYER 2 VICTORY';
+        this.goTitleEl.style.color = '#f2d084';
+        this.goSubtitleEl.textContent = p1Won
+          ? 'PLAYER 2 TANK SHATTERED INTO SCRAP'
+          : 'PLAYER 1 TANK SHATTERED INTO SCRAP';
+        this.goSubtitleEl.style.color = p1Won ? '#8fc2f5' : '#ff9685';
+        this.goStatsEl.textContent =
           `Mode: 2P Local   •   Turns: ${stats.turns}\n` +
-            `P1: ${stats.playerShots} Shots, ${Math.round(stats.playerDamageDealt)} Dmg   •   P2: ${stats.p2Shots} Shots, ${Math.round(stats.p2DamageDealt)} Dmg`,
-        );
+          `P1: ${stats.playerShots} Shots, ${Math.round(stats.playerDamageDealt)} Dmg   •   P2: ${stats.p2Shots} Shots, ${Math.round(stats.p2DamageDealt)} Dmg`;
       } else {
         const won = stats.winner === 'player';
         const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
-        this.goTitle.setFontSize(44).setText(won ? 'VICTORY' : 'DEFEAT').setColor(won ? '#f2d084' : '#e46958');
-        this.goSubtitle
-          .setText(won ? `AI (${diffLabel}) SHATTERED INTO SCRAP` : `DEFEATED BY ${diffLabel} AI`)
-          .setColor('#d4c8b8');
-        this.goStatsText.setText(
+        this.goTitleEl.textContent = won ? 'VICTORY' : 'DEFEAT';
+        this.goTitleEl.style.color = won ? '#f2d084' : '#e46958';
+        this.goSubtitleEl.textContent = won
+          ? `AI (${diffLabel}) SHATTERED INTO SCRAP`
+          : `DEFEATED BY ${diffLabel} AI`;
+        this.goSubtitleEl.style.color = '#d4c8b8';
+        this.goStatsEl.textContent =
           `Difficulty: ${diffLabel}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
-            `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`,
-        );
+          `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`;
       }
       return;
     }
 
     if (screen !== 'playing') return;
 
-    this.drawWindIndicator(wind);
+    this.renderWindIndicator(wind);
+    this.renderWeatherIndicator(weather);
 
     const playerActive =
       (phase === 'player_aim' || phase === 'player_projectile' || phase === 'turn_handoff') &&
       activePlayer === 'player';
     if (this.lastPlayerActive !== playerActive) {
       this.lastPlayerActive = playerActive;
-      this.drawPlateBg(this.playerPlateBg, 216, 54, playerActive ? 0x5b9fe3 : 0x5c4f42);
+      this.playerPlate.classList.toggle('active-player', playerActive);
     }
-
-    const pHpRatio = Phaser.Math.Clamp(player.hp / player.maxHp, 0, 1);
-    this.playerHpFill.setFillStyle(pHpRatio > 0.35 ? 0x3a82c9 : 0xd94836);
-    this.playerHpFill.setScale(pHpRatio, 1);
-    this.playerHpText.setText(`${Math.ceil(player.hp)} / ${player.maxHp}`);
 
     const enemyActive =
       phase === 'ai_turn' ||
@@ -1653,68 +1323,79 @@ export class GameHud {
         activePlayer === 'enemy');
     if (this.lastEnemyActive !== enemyActive) {
       this.lastEnemyActive = enemyActive;
-      this.drawPlateBg(this.enemyPlateBg, 216, 54, enemyActive ? 0xe46b56 : 0x5c4f42);
+      this.enemyPlate.classList.toggle('active-enemy', enemyActive);
     }
 
-    const eHpRatio = Phaser.Math.Clamp(enemy.hp / enemy.maxHp, 0, 1);
-    this.enemyHpFill.setScale(eHpRatio, 1);
-    this.enemyHpText.setText(`${Math.ceil(enemy.hp)} / ${enemy.maxHp}`);
-
-    let bannerColor = 0x7c6855;
+    let bannerColor = '#7c6855';
+    let bannerTitle = 'SETTLING';
+    let bannerTextColor = '#dfd2c2';
     if (phase === 'player_aim' || phase === 'turn_handoff') {
       if (gameMode === '2p') {
         const isP1 = activePlayer === 'player';
-        bannerColor = phase === 'player_aim' && turnTimeLeft <= 5 ? 0xe35442 : isP1 ? 0x5b9fe3 : 0xe46b56;
-        this.turnLabel
-          .setText(isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN")
-          .setColor(isP1 ? '#a6d4ff' : '#ff9d8f');
+        bannerColor = phase === 'player_aim' && turnTimeLeft <= 5 ? '#e35442' : isP1 ? '#5b9fe3' : '#e46b56';
+        bannerTitle = isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN";
+        bannerTextColor = isP1 ? '#a6d4ff' : '#ff9d8f';
       } else {
-        bannerColor = turnTimeLeft <= 5 ? 0xe35442 : 0x5b9fe3;
-        this.turnLabel.setText('YOUR TURN').setColor('#a6d4ff');
+        bannerColor = turnTimeLeft <= 5 ? '#e35442' : '#5b9fe3';
+        bannerTitle = 'YOUR TURN';
+        bannerTextColor = '#a6d4ff';
       }
     } else if (phase === 'player_projectile' || phase === 'ai_projectile') {
-      bannerColor = 0xe5a245;
-      this.turnLabel.setText('SHELL IN FLIGHT').setColor('#ffd480');
+      bannerColor = '#e5a245';
+      bannerTitle = 'SHELL IN FLIGHT';
+      bannerTextColor = '#ffd480';
     } else if (phase === 'ai_turn') {
-      bannerColor = 0xd95948;
-      this.turnLabel.setText('ENEMY TURN').setColor('#ff9d8f');
-    } else {
-      this.turnLabel.setText('SETTLING').setColor('#dfd2c2');
+      bannerColor = '#d95948';
+      bannerTitle = 'ENEMY TURN';
+      bannerTextColor = '#ff9d8f';
     }
-    if (this.lastBannerColor !== bannerColor) {
-      this.lastBannerColor = bannerColor;
-      this.drawTurnBannerBox(bannerColor);
+
+    const bannerKey = `${bannerColor}|${bannerTitle}|${bannerTextColor}`;
+    if (this.lastBannerKey !== bannerKey) {
+      this.lastBannerKey = bannerKey;
+      this.turnBannerEl.style.borderColor = bannerColor;
+      this.turnLabelEl.textContent = bannerTitle;
+      this.turnLabelEl.style.color = bannerTextColor;
     }
 
     const activeShell =
       phase === 'ai_turn' || phase === 'ai_projectile' ? WEAPONS[aiWeapon].shortTag : WEAPONS[selectedWeapon].shortTag;
-    this.turnSubLabel.setText(`TURN ${turnNumber} • ${activeShell}`);
+    const turnSubStr = `TURN ${turnNumber} • ${activeShell}`;
+    if (this.lastTurnSubStr !== turnSubStr) {
+      this.lastTurnSubStr = turnSubStr;
+      this.turnSubEl.textContent = turnSubStr;
+    }
 
     if (phase === 'turn_handoff') {
-      this.turnTimerText.setText(`READY ${Math.ceil(turnTimeLeft)}s`).setColor('#f6d478');
-      this.turnTimerTrough.setVisible(true);
-      this.turnTimerFill
-        .setVisible(true)
-        .setFillStyle(activePlayer === 'player' ? 0x5b9fe3 : 0xe46b56)
-        .setScale(1, 1);
+      const timerStr = `READY ${Math.ceil(turnTimeLeft)}s`;
+      if (this.lastTimerStr !== timerStr) {
+        this.lastTimerStr = timerStr;
+        this.turnTimerEl.textContent = timerStr;
+      }
+      this.turnTimerEl.style.color = '#f6d478';
+      this.turnTimerFillEl.style.width = '100%';
+      this.turnTimerFillEl.style.backgroundColor = activePlayer === 'player' ? '#5b9fe3' : '#e46b56';
     } else if (phase === 'player_aim') {
       const timeRatio = Phaser.Math.Clamp(turnTimeLeft / Math.max(1, turnTimeMax), 0, 1);
       const timeStr = turnTimeLeft < 10 ? `${turnTimeLeft.toFixed(1)}s` : `${Math.ceil(turnTimeLeft)}s`;
       const urgent = turnTimeLeft <= 5;
       const warn = turnTimeLeft <= 10;
-      const normalBarColor = gameMode === '2p' && activePlayer === 'enemy' ? 0xe46b56 : 0x5b9fe3;
-      this.turnTimerText
-        .setText(`TIME ${timeStr}`)
-        .setColor(urgent ? '#ff644e' : warn ? '#ffae42' : '#f6d478');
-      this.turnTimerTrough.setVisible(true);
-      this.turnTimerFill
-        .setVisible(true)
-        .setFillStyle(urgent ? 0xe35442 : warn ? 0xe59c38 : normalBarColor)
-        .setScale(timeRatio, 1);
+      const normalBarColor = gameMode === '2p' && activePlayer === 'enemy' ? '#e46b56' : '#5b9fe3';
+      const timerLabel = `TIME ${timeStr}`;
+      if (this.lastTimerStr !== timerLabel) {
+        this.lastTimerStr = timerLabel;
+        this.turnTimerEl.textContent = timerLabel;
+      }
+      this.turnTimerEl.style.color = urgent ? '#ff644e' : warn ? '#ffae42' : '#f6d478';
+      this.turnTimerFillEl.style.width = `${(timeRatio * 100).toFixed(1)}%`;
+      this.turnTimerFillEl.style.backgroundColor = urgent ? '#e35442' : warn ? '#e59c38' : normalBarColor;
     } else {
-      this.turnTimerText.setText('--').setColor('#8d7f72');
-      this.turnTimerTrough.setVisible(true);
-      this.turnTimerFill.setVisible(false);
+      if (this.lastTimerStr !== '--') {
+        this.lastTimerStr = '--';
+        this.turnTimerEl.textContent = '--';
+      }
+      this.turnTimerEl.style.color = '#8d7f72';
+      this.turnTimerFillEl.style.width = '0%';
     }
 
     if (phase === 'player_aim') {
@@ -1723,27 +1404,35 @@ export class GameHud {
       }
 
       const activeTank = activePlayer === 'player' ? player : enemy;
-      this.angleValueText.setText(`${Math.round(activeTank.barrelAngleDeg)}°`);
-      const pwr = isCharging ? chargePower01 : 0;
-      const pct = Math.round(pwr * 100);
-      this.powerPctText.setText(isCharging ? `${pct}%` : 'READY');
+      const angleStr = `${Math.round(activeTank.barrelAngleDeg)}°`;
+      if (this.lastAngleStr !== angleStr) {
+        this.lastAngleStr = angleStr;
+        this.angleValueEl.textContent = angleStr;
+      }
 
-      const barColor = pwr < 0.5 ? 0xe0a836 : pwr < 0.85 ? 0xe8732c : 0xe03c2b;
-      this.powerFill.setFillStyle(barColor);
-      this.powerFill.setScale(pwr, 1);
+      const pwr = isCharging ? chargePower01 : 0;
+      const pctStr = isCharging ? `${Math.round(pwr * 100)}%` : 'READY';
+      if (this.lastPowerPctStr !== pctStr) {
+        this.lastPowerPctStr = pctStr;
+        this.powerPctEl.textContent = pctStr;
+      }
+
+      const barColor = pwr < 0.5 ? '#e0a836' : pwr < 0.85 ? '#e8732c' : '#e03c2b';
+      this.powerFillEl.style.backgroundColor = barColor;
+      this.powerFillEl.style.width = `${(pwr * 100).toFixed(1)}%`;
 
       if (this.lastShotPower !== null) {
-        this.powerLastMarker.setVisible(true);
-        this.powerLastMarker.setPosition(-93 + 162 * this.lastShotPower, 6);
+        this.powerLastMarkerEl.classList.remove('hud-hidden');
+        this.powerLastMarkerEl.style.left = `${(this.lastShotPower * 100).toFixed(1)}%`;
       } else {
-        this.powerLastMarker.setVisible(false);
+        this.powerLastMarkerEl.classList.add('hud-hidden');
       }
 
       if (this.lastFireCharging !== isCharging) {
         this.lastFireCharging = isCharging;
-        this.drawFireBtn(isCharging);
+        this.fireBtn.classList.toggle('charging', isCharging);
+        this.fireBtn.textContent = isCharging ? 'CHARGING...' : 'HOLD TO FIRE';
       }
-      this.fireBtnText.setText(isCharging ? 'CHARGING...' : 'HOLD TO FIRE');
     }
   }
 }

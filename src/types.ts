@@ -162,6 +162,29 @@ export interface WindState {
   direction: 'left' | 'right' | 'calm';
 }
 
+export interface WeatherState {
+  type: 'clear' | 'acid_rain';
+  acidRainActive: boolean;
+  acidRainRoundsLeft: number;
+  acidRainMaxRounds: number;
+  playerExposed: boolean;
+  enemyExposed: boolean;
+  activeExposureWarning: boolean;
+  exposureBadgeVisible?: boolean;
+  exposureBadgeTimeLeft?: number;
+  playerHighlightAlpha?: number;
+  enemyHighlightAlpha?: number;
+}
+
+export interface AcidRainAudioState {
+  active: boolean;
+  playing: boolean;
+  volume: number;
+  targetVolume: number;
+  sizzleCount: number;
+  lastSizzleKind: 'none' | 'metal' | 'tank' | 'damage';
+}
+
 export interface GameDebugState {
   screen: ScreenState;
   gameMode: GameMode;
@@ -169,9 +192,12 @@ export interface GameDebugState {
   handoffPending: boolean;
   phase: TurnPhase;
   paused: boolean;
+  muted: boolean;
   bgmMuted: boolean;
   bgmVolume: number;
   bgmEffectiveVolume: number;
+  sfxVolume: number;
+  acidRainAudio: AcidRainAudioState;
   difficulty: AiDifficulty;
   mapVariant: MapVariantId;
   mapName: string;
@@ -183,10 +209,17 @@ export interface GameDebugState {
   turnTimeLeft: number;
   turnTimeMax: number;
   wind: WindState;
+  weather: WeatherState;
   score: number;
   lives: number;
   isCharging: boolean;
   chargePower: number;
+  isPeeking: boolean;
+  camX: number;
+  shakeActive: boolean;
+  shakeAmp: number;
+  impactFlashCount: number;
+  lastImpactKind: 'none' | 'direct_tank' | 'heavy_cover' | 'terrain';
   containersCount: number;
   supportsCount: number;
   armoredBlocksCount: number;
@@ -271,6 +304,9 @@ export interface GameHandle {
       windAccel: number;
       selectedWeapon: ShellType;
       mapVariant: MapVariantId;
+      acidRainRoundsLeft: number;
+      playerX: number;
+      enemyX: number;
     }>,
   ): void;
 }
