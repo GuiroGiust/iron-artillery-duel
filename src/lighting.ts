@@ -1,6 +1,9 @@
+import { DEFAULT_CUSTOMIZATION, hexToRgb } from './customization';
 import Phaser from 'phaser';
 import { DestructibleTerrain, TowerSpec, TunnelSpec, WORLD_H, WORLD_W } from './terrain';
 import {
+  FlareDebugState,
+  GameMode,
   NightLightingDebugState,
   ProjectileState,
   ScenarioLightStatus,
@@ -30,38 +33,61 @@ interface ScenarioLight {
 }
 
 interface DynamicFlashLight {
+  kind: 'explosion' | 'muzzle';
   x: number;
   y: number;
   maxRadius: number;
   shellType: ShellType;
+  owner?: 'player' | 'enemy';
   age: number;
   duration: number;
   peakStrength: number;
+  phaseOffset: number;
+}
+
+export interface ActiveFlareLight {
+  id: number;
+  x: number;
+  y: number;
+  roundsLeft: number;
+  grounded: boolean;
+  phaseOffset: number;
+  age: number;
 }
 
 export interface NightRenderParams {
   screen: ScreenState;
+  gameMode: GameMode;
   phase: TurnPhase;
   activePlayer: 'player' | 'enemy';
   player: TankState;
   enemy: TankState;
   projectiles: ProjectileState[];
+  flares: ActiveFlareLight[];
   acidRainActive: boolean;
   onSpark?: (x: number, y: number, kind: 'tower' | 'tunnel') => void;
 }
 
-const LIGHT_TEX_W = 480;
-const LIGHT_TEX_H = 270;
+const LIGHT_TEX_W = 320;
+const LIGHT_TEX_H = 180;
 
-const STAMP_CONE_CUT = 'night-stamp-cone-cut';
-const STAMP_CONE_BEAM = 'night-stamp-cone-beam';
-const STAMP_RADIAL_CUT = 'night-stamp-radial-cut';
-const STAMP_POV_CUT = 'night-stamp-pov-cut';
-const STAMP_POV_TINT = 'night-stamp-pov-tint';
-const STAMP_GLOW_HALO = 'night-stamp-glow-halo';
-const STAMP_BULB_BLOOM = 'night-stamp-bulb-bloom';
+const LIGHT_ATLAS_KEY = 'night-light-atlas';
+const LIGHT_ATLAS_W = 1024;
+const LIGHT_ATLAS_H = 512;
 
-const SHELL_TYPES: ShellType[] = ['he', 'scatter', 'ap', 'acid'];
+const FRAME_CONE_CUT = 'cone-cut';
+const FRAME_CONE_BEAM = 'cone-beam';
+const FRAME_RADIAL_CUT = 'radial-cut';
+const FRAME_POV_CUT = 'pov-cut';
+const FRAME_POV_TINT = 'pov-tint';
+const FRAME_GLOW_HALO = 'glow-halo';
+const FRAME_BULB_BLOOM = 'bulb-bloom';
+const FRAME_PLAYER_HE_WASH = 'wash-he-player';
+const FRAME_PLAYER_HE_HALO = 'halo-he-player';
+const FRAME_P2_HE_WASH = 'wash-he-p2';
+const FRAME_P2_HE_HALO = 'halo-he-p2';
+
+const SHELL_TYPES: ShellType[] = ['he', 'scatter', 'ap', 'acid', 'flare'];
 
 const CONE_STAMP_SIZE = 256;
 const CONE_BASE_RADIUS = 250;
@@ -82,6 +108,8 @@ function getShellLightColor(shellType: ShellType): { r: number; g: number; b: nu
       return { r: 125, g: 255, b: 74 };
     case 'scatter':
       return { r: 255, g: 118, b: 64 };
+    case 'flare':
+      return { r: 255, g: 44, b: 44 };
     case 'he':
     default:
       return { r: 246, g: 185, b: 78 };
@@ -89,8 +117,10 @@ function getShellLightColor(shellType: ShellType): { r: number; g: number; b: nu
 }
 
 function getShellSpotlightColor(shellType: ShellType): { r: number; g: number; b: number } {
-  // Subtle, low-saturation shell-colored pool: carries each shell type's unmistakable hue
-  // (amber HE, ember Scatter, cyan AP, toxic green Acid) without washing out night contrast.
+  // Flare uses a deep vivid crimson-red light pool; other shells use a subtly toned hue.
+  if (shellType === 'flare') {
+    return { r: 255, g: 48, b: 42 };
+  }
   const base = getShellLightColor(shellType);
   const satMix = 0.72;
   const neutralR = 165;
@@ -103,12 +133,28 @@ function getShellSpotlightColor(shellType: ShellType): { r: number; g: number; b
   };
 }
 
-function getShellWashStampKey(shellType: ShellType): string {
-  return `night-stamp-shell-wash-${shellType}`;
+const SHELL_WASH_FRAMES: Record<ShellType, string> = {
+  he: 'wash-he',
+  scatter: 'wash-scatter',
+  ap: 'wash-ap',
+  acid: 'wash-acid',
+  flare: 'wash-flare',
+};
+
+const SHELL_HALO_FRAMES: Record<ShellType, string> = {
+  he: 'halo-he',
+  scatter: 'halo-scatter',
+  ap: 'halo-ap',
+  acid: 'halo-acid',
+  flare: 'halo-flare',
+};
+
+function getShellWashFrame(shellType: ShellType): string {
+  return SHELL_WASH_FRAMES[shellType];
 }
 
-function getShellHaloStampKey(shellType: ShellType): string {
-  return `night-stamp-shell-halo-${shellType}`;
+function getShellHaloFrame(shellType: ShellType): string {
+  return SHELL_HALO_FRAMES[shellType];
 }
 
 function getShellSourceTexKey(shellType: ShellType): string {
@@ -119,6 +165,8 @@ function getShellSourceTexKey(shellType: ShellType): string {
       return 'shell-acid';
     case 'scatter':
       return 'shell-scatter';
+    case 'flare':
+      return 'shell-flare';
     case 'he':
     default:
       return 'shell-he';
@@ -129,6 +177,18 @@ function getShellHighlightTexKey(shellType: ShellType): string {
   return `night-shell-highlight-${shellType}`;
 }
 
+const PLAYER_HE_HIGHLIGHT_KEY = 'night-shell-highlight-he-player';
+const P2_HE_HIGHLIGHT_KEY = 'night-shell-highlight-he-p2';
+
+interface QueuedWashStamp {
+  frame: string;
+  x: number;
+  y: number;
+  scaleX: number;
+  scaleY: number;
+  alpha: number;
+}
+
 export class NightLightingSystem {
   private scene: Phaser.Scene;
   private enabled = false;
@@ -137,8 +197,32 @@ export class NightLightingSystem {
   private glowPool: Phaser.GameObjects.Image[] = [];
   private shellHighlights: Phaser.GameObjects.Image[] = [];
 
+  private lightTexW = LIGHT_TEX_W;
+  private lightTexH = LIGHT_TEX_H;
   private scenarioLights: ScenarioLight[] = [];
   private flashLights: DynamicFlashLight[] = [];
+  private activeProjsScratch: ProjectileState[] = [];
+  private washQueue: QueuedWashStamp[] = [];
+  private washQueueLen = 0;
+  private readonly flickerScratch = { intensity: 1, radiusMult: 1 };
+  private lastFlaresRef: ActiveFlareLight[] = [];
+  private readonly stampCfg: {
+    alpha: number;
+    originX: number;
+    originY: number;
+    rotation: number;
+    scaleX: number;
+    scaleY: number;
+    blendMode: Phaser.BlendModes | number;
+  } = {
+    alpha: 1,
+    originX: 0.5,
+    originY: 0.5,
+    rotation: 0,
+    scaleX: 1,
+    scaleY: 1,
+    blendMode: Phaser.BlendModes.NORMAL,
+  };
   private ambientAlpha = CLEAR_NIGHT_ALPHA;
   private elapsed = 0;
   private playerPovWeight = 1;
@@ -146,237 +230,205 @@ export class NightLightingSystem {
   private lastShellLightsCount = 0;
   private lastPovOwner: 'player' | 'enemy' | 'both' | 'none' = 'none';
   private lastAcidRainDarker = false;
+  private playerHeShellHex = DEFAULT_CUSTOMIZATION.shellColor;
+  private p2HeShellHex = DEFAULT_CUSTOMIZATION.p2.shellColor;
+  private hasPlayerCustomHe = false;
+  private hasP2CustomHe = false;
+  private lastGameMode: GameMode = '1p';
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
-    this.ensureStampTextures();
+    this.ensureStampAtlas();
     this.initDisplayObjects();
+    // Pre-warm all 5 default shell highlight textures once so firing never stalls mid-frame
+    for (let i = 0; i < SHELL_TYPES.length; i++) {
+      this.ensureShellHighlightTexture(SHELL_TYPES[i], null);
+    }
   }
 
-  private ensureStampTextures(): void {
-    // 1. Feathered 5-layer spotlight cone cutout (baked once, reused for all tower/tunnel lights)
-    if (!this.scene.textures.exists(STAMP_CONE_CUT)) {
-      const tex = this.scene.textures.createCanvas(STAMP_CONE_CUT, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
-      if (tex) {
-        const ctx = tex.getContext();
-        const cx = CONE_STAMP_SIZE * 0.5;
-        const baseHalfAngle = Math.atan2(CONE_BASE_HALF_W, CONE_BASE_RADIUS);
-        const centerAngle = Math.PI * 0.5;
-        ctx.clearRect(0, 0, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
-        const cutLayers: Array<{ angleMult: number; weight: number }> = [
-          { angleMult: 0.58, weight: 0.39 },
-          { angleMult: 0.76, weight: 0.3 },
-          { angleMult: 0.94, weight: 0.21 },
-          { angleMult: 1.12, weight: 0.13 },
-          { angleMult: 1.3, weight: 0.065 },
-        ];
-        for (const layer of cutLayers) {
-          const aHalf = baseHalfAngle * layer.angleMult;
-          const w = layer.weight;
-          const grad = ctx.createRadialGradient(cx, 0, 0, cx, 0, CONE_BASE_RADIUS);
-          grad.addColorStop(0, `rgba(255,255,255,${w.toFixed(3)})`);
-          grad.addColorStop(0.28, `rgba(255,255,255,${(w * 0.82).toFixed(3)})`);
-          grad.addColorStop(0.54, `rgba(255,255,255,${(w * 0.44).toFixed(3)})`);
-          grad.addColorStop(0.76, `rgba(255,255,255,${(w * 0.15).toFixed(3)})`);
-          grad.addColorStop(0.91, `rgba(255,255,255,${(w * 0.03).toFixed(3)})`);
-          grad.addColorStop(1, 'rgba(255,255,255,0)');
-          ctx.beginPath();
-          ctx.moveTo(cx, 0);
-          ctx.arc(cx, 0, CONE_BASE_RADIUS, centerAngle - aHalf, centerAngle + aHalf);
-          ctx.closePath();
-          ctx.fillStyle = grad;
-          ctx.fill();
-        }
-        tex.refresh();
-      }
+  private drawRadialCell(
+    ctx: CanvasRenderingContext2D,
+    ox: number,
+    oy: number,
+    innerR: number,
+    stops: Array<[number, string]>,
+  ): void {
+    ctx.clearRect(ox, oy, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+    const cx = ox + RADIAL_STAMP_SIZE * 0.5;
+    const cy = oy + RADIAL_STAMP_SIZE * 0.5;
+    const grad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, RADIAL_BASE_R);
+    for (let i = 0; i < stops.length; i++) {
+      grad.addColorStop(stops[i][0], stops[i][1]);
     }
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, RADIAL_BASE_R, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
-    // 2. Volumetric warm sodium-amber cone beam (baked once for world-space ADD sprites)
-    if (!this.scene.textures.exists(STAMP_CONE_BEAM)) {
-      const tex = this.scene.textures.createCanvas(STAMP_CONE_BEAM, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
-      if (tex) {
-        const ctx = tex.getContext();
-        const cx = CONE_STAMP_SIZE * 0.5;
-        const baseHalfAngle = Math.atan2(CONE_BASE_HALF_W, CONE_BASE_RADIUS);
-        const centerAngle = Math.PI * 0.5;
-        ctx.clearRect(0, 0, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
-        ctx.globalCompositeOperation = 'lighter';
-        const beamLayers: Array<{ angleMult: number; weight: number }> = [
-          { angleMult: 0.6, weight: 0.36 },
-          { angleMult: 0.8, weight: 0.28 },
-          { angleMult: 1.0, weight: 0.2 },
-          { angleMult: 1.18, weight: 0.11 },
-          { angleMult: 1.32, weight: 0.05 },
-        ];
-        for (const layer of beamLayers) {
-          const aHalf = baseHalfAngle * layer.angleMult;
-          const a = layer.weight;
-          const grad = ctx.createRadialGradient(cx, 0, 0, cx, 0, CONE_BASE_RADIUS);
-          grad.addColorStop(0, `rgba(255, 212, 132, ${a.toFixed(3)})`);
-          grad.addColorStop(0.32, `rgba(255, 192, 102, ${(a * 0.62).toFixed(3)})`);
-          grad.addColorStop(0.64, `rgba(255, 178, 84, ${(a * 0.22).toFixed(3)})`);
-          grad.addColorStop(0.88, `rgba(255, 172, 76, ${(a * 0.04).toFixed(3)})`);
-          grad.addColorStop(1, 'rgba(255, 172, 76, 0)');
-          ctx.beginPath();
-          ctx.moveTo(cx, 0);
-          ctx.arc(cx, 0, CONE_BASE_RADIUS, centerAngle - aHalf, centerAngle + aHalf);
-          ctx.closePath();
-          ctx.fillStyle = grad;
-          ctx.fill();
-        }
-        tex.refresh();
-      }
+  private ensureStampAtlas(): void {
+    if (this.scene.textures.exists(LIGHT_ATLAS_KEY)) {
+      return;
     }
+    const tex = this.scene.textures.createCanvas(LIGHT_ATLAS_KEY, LIGHT_ATLAS_W, LIGHT_ATLAS_H);
+    if (!tex) return;
+    const ctx = tex.getContext();
+    ctx.clearRect(0, 0, LIGHT_ATLAS_W, LIGHT_ATLAS_H);
 
-    // 3. Smooth radial cutout stamp (for bulb halos, tunnel pools, shell lights, explosion flashes)
-    if (!this.scene.textures.exists(STAMP_RADIAL_CUT)) {
-      const tex = this.scene.textures.createCanvas(STAMP_RADIAL_CUT, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-      if (tex) {
-        const ctx = tex.getContext();
-        const c = RADIAL_STAMP_SIZE * 0.5;
-        ctx.clearRect(0, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-        const grad = ctx.createRadialGradient(c, c, 0, c, c, RADIAL_BASE_R);
-        grad.addColorStop(0, 'rgba(255,255,255,1)');
-        grad.addColorStop(0.45, 'rgba(255,255,255,0.68)');
-        grad.addColorStop(0.8, 'rgba(255,255,255,0.22)');
+    // 1. Feathered 5-layer spotlight cone cutout at (0, 0, 256, 256)
+    {
+      const cx = CONE_STAMP_SIZE * 0.5;
+      const baseHalfAngle = Math.atan2(CONE_BASE_HALF_W, CONE_BASE_RADIUS);
+      const centerAngle = Math.PI * 0.5;
+      const cutLayers: Array<{ angleMult: number; weight: number }> = [
+        { angleMult: 0.58, weight: 0.39 },
+        { angleMult: 0.76, weight: 0.3 },
+        { angleMult: 0.94, weight: 0.21 },
+        { angleMult: 1.12, weight: 0.13 },
+        { angleMult: 1.3, weight: 0.065 },
+      ];
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
+      ctx.clip();
+      for (const layer of cutLayers) {
+        const aHalf = baseHalfAngle * layer.angleMult;
+        const w = layer.weight;
+        const grad = ctx.createRadialGradient(cx, 0, 0, cx, 0, CONE_BASE_RADIUS);
+        grad.addColorStop(0, `rgba(255,255,255,${w.toFixed(3)})`);
+        grad.addColorStop(0.28, `rgba(255,255,255,${(w * 0.82).toFixed(3)})`);
+        grad.addColorStop(0.54, `rgba(255,255,255,${(w * 0.44).toFixed(3)})`);
+        grad.addColorStop(0.76, `rgba(255,255,255,${(w * 0.15).toFixed(3)})`);
+        grad.addColorStop(0.91, `rgba(255,255,255,${(w * 0.03).toFixed(3)})`);
         grad.addColorStop(1, 'rgba(255,255,255,0)');
-        ctx.fillStyle = grad;
         ctx.beginPath();
-        ctx.arc(c, c, RADIAL_BASE_R, 0, Math.PI * 2);
-        ctx.fill();
-        tex.refresh();
-      }
-    }
-
-    // 4. Tank POV radial cutout stamp
-    if (!this.scene.textures.exists(STAMP_POV_CUT)) {
-      const tex = this.scene.textures.createCanvas(STAMP_POV_CUT, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-      if (tex) {
-        const ctx = tex.getContext();
-        const c = RADIAL_STAMP_SIZE * 0.5;
-        ctx.clearRect(0, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-        const grad = ctx.createRadialGradient(c, c, RADIAL_BASE_R * 0.08, c, c, RADIAL_BASE_R);
-        grad.addColorStop(0, 'rgba(255,255,255,1)');
-        grad.addColorStop(0.42, 'rgba(255,255,255,0.56)');
-        grad.addColorStop(0.78, 'rgba(255,255,255,0.16)');
-        grad.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.moveTo(cx, 0);
+        ctx.arc(cx, 0, CONE_BASE_RADIUS, centerAngle - aHalf, centerAngle + aHalf);
+        ctx.closePath();
         ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(c, c, RADIAL_BASE_R, 0, Math.PI * 2);
         ctx.fill();
-        tex.refresh();
       }
+      ctx.restore();
+      tex.add(FRAME_CONE_CUT, 0, 0, 0, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
     }
 
-    // 5. Tank POV cool muted blue-slate perception wash stamp
-    if (!this.scene.textures.exists(STAMP_POV_TINT)) {
-      const tex = this.scene.textures.createCanvas(STAMP_POV_TINT, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-      if (tex) {
-        const ctx = tex.getContext();
-        const c = RADIAL_STAMP_SIZE * 0.5;
-        ctx.clearRect(0, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-        const grad = ctx.createRadialGradient(c, c, RADIAL_BASE_R * 0.06, c, c, RADIAL_BASE_R);
-        grad.addColorStop(0, 'rgba(36, 72, 118, 1)');
-        grad.addColorStop(0.5, 'rgba(28, 56, 94, 0.62)');
-        grad.addColorStop(0.85, 'rgba(20, 40, 70, 0.18)');
-        grad.addColorStop(1, 'rgba(20, 40, 70, 0)');
+    // 2. Volumetric warm sodium-amber cone beam at (256, 0, 256, 256)
+    {
+      const ox = 256;
+      const cx = ox + CONE_STAMP_SIZE * 0.5;
+      const baseHalfAngle = Math.atan2(CONE_BASE_HALF_W, CONE_BASE_RADIUS);
+      const centerAngle = Math.PI * 0.5;
+      const beamLayers: Array<{ angleMult: number; weight: number }> = [
+        { angleMult: 0.6, weight: 0.36 },
+        { angleMult: 0.8, weight: 0.28 },
+        { angleMult: 1.0, weight: 0.2 },
+        { angleMult: 1.18, weight: 0.11 },
+        { angleMult: 1.32, weight: 0.05 },
+      ];
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(ox, 0, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
+      ctx.clip();
+      ctx.globalCompositeOperation = 'lighter';
+      for (const layer of beamLayers) {
+        const aHalf = baseHalfAngle * layer.angleMult;
+        const a = layer.weight;
+        const grad = ctx.createRadialGradient(cx, 0, 0, cx, 0, CONE_BASE_RADIUS);
+        grad.addColorStop(0, `rgba(255, 212, 132, ${a.toFixed(3)})`);
+        grad.addColorStop(0.32, `rgba(255, 192, 102, ${(a * 0.62).toFixed(3)})`);
+        grad.addColorStop(0.64, `rgba(255, 178, 84, ${(a * 0.22).toFixed(3)})`);
+        grad.addColorStop(0.88, `rgba(255, 172, 76, ${(a * 0.04).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(255, 172, 76, 0)');
+        ctx.beginPath();
+        ctx.moveTo(cx, 0);
+        ctx.arc(cx, 0, CONE_BASE_RADIUS, centerAngle - aHalf, centerAngle + aHalf);
+        ctx.closePath();
         ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(c, c, RADIAL_BASE_R, 0, Math.PI * 2);
         ctx.fill();
-        tex.refresh();
       }
+      ctx.restore();
+      tex.add(FRAME_CONE_BEAM, 0, ox, 0, CONE_STAMP_SIZE, CONE_STAMP_SIZE);
     }
 
-    // 6. White radial glow halo stamp (for hot explosion cores)
-    if (!this.scene.textures.exists(STAMP_GLOW_HALO)) {
-      const tex = this.scene.textures.createCanvas(STAMP_GLOW_HALO, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-      if (tex) {
-        const ctx = tex.getContext();
-        const c = RADIAL_STAMP_SIZE * 0.5;
-        ctx.clearRect(0, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-        const grad = ctx.createRadialGradient(c, c, 0, c, c, RADIAL_BASE_R);
-        grad.addColorStop(0, 'rgba(255,248,224,1)');
-        grad.addColorStop(0.5, 'rgba(255,244,210,0.36)');
-        grad.addColorStop(1, 'rgba(255,244,210,0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(c, c, RADIAL_BASE_R, 0, Math.PI * 2);
-        ctx.fill();
-        tex.refresh();
-      }
+    // 3. Smooth radial cutout stamp at (512, 0)
+    this.drawRadialCell(ctx, 512, 0, 0, [
+      [0, 'rgba(255,255,255,1)'],
+      [0.45, 'rgba(255,255,255,0.68)'],
+      [0.8, 'rgba(255,255,255,0.22)'],
+      [1, 'rgba(255,255,255,0)'],
+    ]);
+    tex.add(FRAME_RADIAL_CUT, 0, 512, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+
+    // 4. Tank POV radial cutout stamp at (640, 0)
+    this.drawRadialCell(ctx, 640, 0, RADIAL_BASE_R * 0.08, [
+      [0, 'rgba(255,255,255,1)'],
+      [0.42, 'rgba(255,255,255,0.56)'],
+      [0.78, 'rgba(255,255,255,0.16)'],
+      [1, 'rgba(255,255,255,0)'],
+    ]);
+    tex.add(FRAME_POV_CUT, 0, 640, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+
+    // 5. Tank POV cool muted blue-slate perception wash stamp at (768, 0)
+    this.drawRadialCell(ctx, 768, 0, RADIAL_BASE_R * 0.06, [
+      [0, 'rgba(36, 72, 118, 1)'],
+      [0.5, 'rgba(28, 56, 94, 0.62)'],
+      [0.85, 'rgba(20, 40, 70, 0.18)'],
+      [1, 'rgba(20, 40, 70, 0)'],
+    ]);
+    tex.add(FRAME_POV_TINT, 0, 768, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+
+    // 6. White radial glow halo stamp at (896, 0)
+    this.drawRadialCell(ctx, 896, 0, 0, [
+      [0, 'rgba(255,248,224,1)'],
+      [0.5, 'rgba(255,244,210,0.36)'],
+      [1, 'rgba(255,244,210,0)'],
+    ]);
+    tex.add(FRAME_GLOW_HALO, 0, 896, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+
+    // 7. Warm sodium-amber bulb bloom stamp at (512, 128)
+    this.drawRadialCell(ctx, 512, 128, 0, [
+      [0, 'rgba(255,224,155,1)'],
+      [0.5, 'rgba(255,214,132,0.36)'],
+      [1, 'rgba(255,214,132,0)'],
+    ]);
+    tex.add(FRAME_BULB_BLOOM, 0, 512, 128, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+
+    // Reserve custom HE stamp frames inside the same single atlas
+    tex.add(FRAME_PLAYER_HE_WASH, 0, 640, 128, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+    tex.add(FRAME_PLAYER_HE_HALO, 0, 768, 128, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+    tex.add(FRAME_P2_HE_WASH, 0, 896, 128, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+    tex.add(FRAME_P2_HE_HALO, 0, 0, 256, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+
+    // 8. Per-shell subtle atmospheric wash (y=256) & colored glow halo (y=384) stamps
+    for (let i = 0; i < SHELL_TYPES.length; i++) {
+      const st = SHELL_TYPES[i];
+      const col = getShellSpotlightColor(st);
+      const cellX = 128 + i * RADIAL_STAMP_SIZE;
+
+      this.drawRadialCell(ctx, cellX, 256, RADIAL_BASE_R * 0.06, [
+        [0, `rgba(${col.r},${col.g},${col.b},1)`],
+        [0.45, `rgba(${col.r},${col.g},${col.b},0.62)`],
+        [0.8, `rgba(${col.r},${col.g},${col.b},0.2)`],
+        [1, `rgba(${col.r},${col.g},${col.b},0)`],
+      ]);
+      tex.add(SHELL_WASH_FRAMES[st], 0, cellX, 256, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
+
+      this.drawRadialCell(ctx, cellX, 384, 0, [
+        [0, `rgba(${col.r},${col.g},${col.b},1)`],
+        [0.5, `rgba(${col.r},${col.g},${col.b},0.38)`],
+        [1, `rgba(${col.r},${col.g},${col.b},0)`],
+      ]);
+      tex.add(SHELL_HALO_FRAMES[st], 0, cellX, 384, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
     }
 
-    // 7. Warm sodium-amber bulb bloom stamp (pre-baked color so Phaser.CANVAS renders true tint)
-    if (!this.scene.textures.exists(STAMP_BULB_BLOOM)) {
-      const tex = this.scene.textures.createCanvas(STAMP_BULB_BLOOM, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-      if (tex) {
-        const ctx = tex.getContext();
-        const c = RADIAL_STAMP_SIZE * 0.5;
-        ctx.clearRect(0, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-        const grad = ctx.createRadialGradient(c, c, 0, c, c, RADIAL_BASE_R);
-        grad.addColorStop(0, 'rgba(255,224,155,1)');
-        grad.addColorStop(0.5, 'rgba(255,214,132,0.36)');
-        grad.addColorStop(1, 'rgba(255,214,132,0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(c, c, RADIAL_BASE_R, 0, Math.PI * 2);
-        ctx.fill();
-        tex.refresh();
-      }
-    }
-
-    // 8. Per-shell subtle atmospheric wash & gentle colored glow halo stamps
-    //    (pre-baked per ShellType so Phaser.CANVAS & WebGL both render true shell-tinted spotlights)
-    for (const st of SHELL_TYPES) {
-      const washKey = getShellWashStampKey(st);
-      if (!this.scene.textures.exists(washKey)) {
-        const tex = this.scene.textures.createCanvas(washKey, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-        if (tex) {
-          const col = getShellSpotlightColor(st);
-          const ctx = tex.getContext();
-          const c = RADIAL_STAMP_SIZE * 0.5;
-          ctx.clearRect(0, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-          const grad = ctx.createRadialGradient(c, c, RADIAL_BASE_R * 0.06, c, c, RADIAL_BASE_R);
-          grad.addColorStop(0, `rgba(${col.r},${col.g},${col.b},1)`);
-          grad.addColorStop(0.45, `rgba(${col.r},${col.g},${col.b},0.62)`);
-          grad.addColorStop(0.8, `rgba(${col.r},${col.g},${col.b},0.2)`);
-          grad.addColorStop(1, `rgba(${col.r},${col.g},${col.b},0)`);
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.arc(c, c, RADIAL_BASE_R, 0, Math.PI * 2);
-          ctx.fill();
-          tex.refresh();
-        }
-      }
-
-      const haloKey = getShellHaloStampKey(st);
-      if (!this.scene.textures.exists(haloKey)) {
-        const tex = this.scene.textures.createCanvas(haloKey, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-        if (tex) {
-          const col = getShellSpotlightColor(st);
-          const ctx = tex.getContext();
-          const c = RADIAL_STAMP_SIZE * 0.5;
-          ctx.clearRect(0, 0, RADIAL_STAMP_SIZE, RADIAL_STAMP_SIZE);
-          const grad = ctx.createRadialGradient(c, c, 0, c, c, RADIAL_BASE_R);
-          grad.addColorStop(0, `rgba(${col.r},${col.g},${col.b},1)`);
-          grad.addColorStop(0.5, `rgba(${col.r},${col.g},${col.b},0.38)`);
-          grad.addColorStop(1, `rgba(${col.r},${col.g},${col.b},0)`);
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.arc(c, c, RADIAL_BASE_R, 0, Math.PI * 2);
-          ctx.fill();
-          tex.refresh();
-        }
-      }
-    }
+    tex.refresh();
   }
 
   private initDisplayObjects(): void {
     this.fixtureGfx = this.scene.add.graphics().setDepth(12.5).setVisible(false);
 
     this.darknessRT = this.scene.add
-      .renderTexture(0, 0, LIGHT_TEX_W, LIGHT_TEX_H)
+      .renderTexture(0, 0, this.lightTexW, this.lightTexH)
       .setOrigin(0, 0)
       .setDepth(52)
       .setVisible(false);
@@ -392,8 +444,8 @@ export class NightLightingSystem {
     this.fixtureGfx.setVisible(enabled);
     if (!enabled) {
       this.hideAllGlows();
-      for (const h of this.shellHighlights) {
-        h.setVisible(false);
+      for (let i = 0; i < this.shellHighlights.length; i++) {
+        this.shellHighlights[i].setVisible(false);
       }
     } else {
       this.redrawFixtures();
@@ -401,27 +453,50 @@ export class NightLightingSystem {
   }
 
   private hideAllGlows(): void {
-    for (const g of this.glowPool) {
-      g.setVisible(false);
+    for (let i = 0; i < this.glowPool.length; i++) {
+      this.glowPool[i].setVisible(false);
     }
   }
 
-  private acquireGlowSprite(index: number, texKey: string): Phaser.GameObjects.Image {
+  private acquireGlowSprite(index: number, frameName: string): Phaser.GameObjects.Image {
     let img = this.glowPool[index];
     if (!img) {
       img = this.scene.add
-        .image(0, 0, texKey)
+        .image(0, 0, LIGHT_ATLAS_KEY, frameName)
         .setDepth(53)
         .setBlendMode(Phaser.BlendModes.ADD);
       this.glowPool[index] = img;
-    } else if (img.texture.key !== texKey) {
-      img.setTexture(texKey);
+    } else if (img.frame.name !== frameName) {
+      img.setFrame(frameName);
     }
     return img;
   }
 
+  private queueWashStamp(
+    frame: string,
+    x: number,
+    y: number,
+    scaleX: number,
+    scaleY: number,
+    alpha: number,
+  ): void {
+    const idx = this.washQueueLen++;
+    let item = this.washQueue[idx];
+    if (!item) {
+      item = { frame, x, y, scaleX, scaleY, alpha };
+      this.washQueue[idx] = item;
+    } else {
+      item.frame = frame;
+      item.x = x;
+      item.y = y;
+      item.scaleX = scaleX;
+      item.scaleY = scaleY;
+      item.alpha = alpha;
+    }
+  }
+
   public clearDynamicLights(): void {
-    this.flashLights = [];
+    this.flashLights.length = 0;
   }
 
   public destroy(): void {
@@ -437,6 +512,8 @@ export class NightLightingSystem {
     this.shellHighlights = [];
     this.scenarioLights = [];
     this.flashLights = [];
+    this.washQueue = [];
+    this.washQueueLen = 0;
   }
 
   public buildScenarioLights(
@@ -611,35 +688,188 @@ export class NightLightingSystem {
     onSpark?.(light.x, light.y, light.kind);
   }
 
+  private buildCustomHeStamps(
+    hex: string,
+    washX: number,
+    washY: number,
+    haloX: number,
+    haloY: number,
+    highlightKey: string,
+  ): void {
+    const tex = this.scene.textures.get(LIGHT_ATLAS_KEY) as Phaser.Textures.CanvasTexture | undefined;
+    if (tex && typeof tex.getContext === 'function') {
+      const base = hexToRgb(hex);
+      const satMix = 0.78;
+      const colR = Math.round(165 * (1 - satMix) + base.r * satMix);
+      const colG = Math.round(172 * (1 - satMix) + base.g * satMix);
+      const colB = Math.round(182 * (1 - satMix) + base.b * satMix);
+      const ctx = tex.getContext();
+
+      this.drawRadialCell(ctx, washX, washY, RADIAL_BASE_R * 0.06, [
+        [0, `rgba(${colR},${colG},${colB},1)`],
+        [0.45, `rgba(${colR},${colG},${colB},0.62)`],
+        [0.8, `rgba(${colR},${colG},${colB},0.2)`],
+        [1, `rgba(${colR},${colG},${colB},0)`],
+      ]);
+
+      this.drawRadialCell(ctx, haloX, haloY, 0, [
+        [0, `rgba(${colR},${colG},${colB},1)`],
+        [0.5, `rgba(${colR},${colG},${colB},0.38)`],
+        [1, `rgba(${colR},${colG},${colB},0)`],
+      ]);
+
+      tex.refresh();
+    }
+
+    if (this.scene.textures.exists(highlightKey)) {
+      this.scene.textures.remove(highlightKey);
+    }
+  }
+
+  public setPlayerHeShellColor(hex: string): void {
+    const clean = hex.toLowerCase();
+    this.playerHeShellHex = clean;
+    this.hasPlayerCustomHe = clean !== DEFAULT_CUSTOMIZATION.shellColor;
+    if (this.hasPlayerCustomHe) {
+      this.buildCustomHeStamps(clean, 640, 128, 768, 128, PLAYER_HE_HIGHLIGHT_KEY);
+    } else if (this.scene.textures.exists(PLAYER_HE_HIGHLIGHT_KEY)) {
+      this.scene.textures.remove(PLAYER_HE_HIGHLIGHT_KEY);
+    }
+  }
+
+  public setP2HeShellColor(hex: string): void {
+    const clean = hex.toLowerCase();
+    this.p2HeShellHex = clean;
+    this.hasP2CustomHe = clean !== DEFAULT_CUSTOMIZATION.p2.shellColor;
+    if (this.hasP2CustomHe) {
+      this.buildCustomHeStamps(clean, 896, 128, 0, 256, P2_HE_HIGHLIGHT_KEY);
+    } else if (this.scene.textures.exists(P2_HE_HIGHLIGHT_KEY)) {
+      this.scene.textures.remove(P2_HE_HIGHLIGHT_KEY);
+    }
+  }
+
+  private getCustomHeOwner(shellType: ShellType, owner?: 'player' | 'enemy'): 'player' | 'p2' | null {
+    if (shellType !== 'he') return null;
+    if (owner === 'player' && this.hasPlayerCustomHe) {
+      return 'player';
+    }
+    if (owner === 'enemy' && this.lastGameMode === '2p' && this.hasP2CustomHe) {
+      return 'p2';
+    }
+    return null;
+  }
+
+  private computeFlareFlicker(
+    timeSec: number,
+    phaseOffset: number,
+    isFinalRound = false,
+  ): { intensity: number; radiusMult: number } {
+    // Organic multi-frequency flicker like a real burning magnesium/strontium flare
+    const out = this.flickerScratch;
+    if (isFinalRound) {
+      // Dying final-round flare: noticeably dimmer with erratic sputters and pulsing shrink
+      const dyingWave = Math.sin(timeSec * 7.8 + phaseOffset * 1.4) * 0.1;
+      const errMed = Math.sin(timeSec * 23.4 + phaseOffset * 2.7) * 0.11;
+      const errFast = Math.sin(timeSec * 51.9 + phaseOffset * 4.3) * 0.08;
+      const sputterVal = Math.sin(timeSec * 67.3 + phaseOffset * 5.1);
+      const deepDrop = sputterVal > 0.48 ? -0.18 : sputterVal < -0.68 ? -0.12 : 0;
+      out.intensity = Phaser.Math.Clamp(0.47 + dyingWave + errMed + errFast + deepDrop, 0.2, 0.64);
+      out.radiusMult = Phaser.Math.Clamp(0.67 + dyingWave * 0.65 + errMed * 0.45 + deepDrop * 0.35, 0.52, 0.78);
+      return out;
+    }
+    const slow = Math.sin(timeSec * 5.3 + phaseOffset) * 0.04;
+    const med = Math.sin(timeSec * 19.7 + phaseOffset * 2.1) * 0.065;
+    const fast = Math.sin(timeSec * 43.1 + phaseOffset * 3.7) * 0.045;
+    const sputter = Math.sin(timeSec * 71.3 + phaseOffset * 5.3) > 0.72 ? -0.07 : 0;
+    out.intensity = Phaser.Math.Clamp(0.94 + slow + med + fast + sputter, 0.76, 1.06);
+    out.radiusMult = Phaser.Math.Clamp(1.0 + slow * 0.7 + med * 0.55 + fast * 0.35, 0.91, 1.07);
+    return out;
+  }
+
   public spawnExplosionLight(
     x: number,
     y: number,
     shellType: ShellType,
     isBomblet = false,
     scaleMult = 1.0,
+    owner?: 'player' | 'enemy',
+    durationOverride?: number,
   ): void {
-    const baseRadius = isBomblet ? 250 : shellType === 'he' ? 410 : shellType === 'acid' ? 350 : 340;
-    const duration = isBomblet ? 0.45 : shellType === 'he' ? 0.72 : 0.58;
+    let baseRadius: number;
+    let baseDuration: number;
+    let basePeak: number;
+
+    if (shellType === 'flare') {
+      baseRadius = 240;
+      baseDuration = 0.45;
+      basePeak = 0.78;
+    } else if (isBomblet) {
+      // Scatter sub-munitions: smaller radius & softer intensity, but still lasts full 0.71s fireball + fade
+      baseRadius = 265;
+      baseDuration = 0.88;
+      basePeak = 0.82;
+    } else if (shellType === 'he') {
+      // Large explosive: wide warm illumination through full fireball and cooling embers
+      baseRadius = 435;
+      baseDuration = 1.08;
+      basePeak = 1.0;
+    } else if (shellType === 'acid') {
+      // Acid splash: tighter radius, lasts through splash ring and glowing toxic fumes
+      baseRadius = 315;
+      baseDuration = 0.84;
+      basePeak = 0.84;
+    } else if (shellType === 'scatter') {
+      // Unsplit scatter shell
+      baseRadius = 355;
+      baseDuration = 0.94;
+      basePeak = 0.9;
+    } else {
+      // AP or other standard detonation
+      baseRadius = 345;
+      baseDuration = 0.92;
+      basePeak = 0.88;
+    }
+
+    const scaledDuration =
+      durationOverride ??
+      baseDuration * (scaleMult > 1 ? Math.min(1.32, 0.86 + 0.14 * scaleMult) : 1);
+    const peakStrength = Phaser.Math.Clamp(
+      basePeak * (scaleMult < 1 ? 0.65 + 0.35 * scaleMult : Math.min(1.06, scaleMult)),
+      0.45,
+      1.0,
+    );
+
     this.flashLights.push({
+      kind: 'explosion',
       x,
       y,
       maxRadius: baseRadius * scaleMult,
       shellType,
+      owner,
       age: 0,
-      duration,
-      peakStrength: Math.min(1.0, 0.96 * scaleMult),
+      duration: scaledDuration,
+      peakStrength,
+      phaseOffset: this.elapsed * 3.7 + x * 0.017 + y * 0.023,
     });
   }
 
-  public spawnMuzzleLight(x: number, y: number, shellType: ShellType): void {
+  public spawnMuzzleLight(
+    x: number,
+    y: number,
+    shellType: ShellType,
+    owner?: 'player' | 'enemy',
+  ): void {
     this.flashLights.push({
+      kind: 'muzzle',
       x,
       y,
       maxRadius: 215,
       shellType,
+      owner,
       age: 0,
       duration: 0.24,
       peakStrength: 0.88,
+      phaseOffset: 0,
     });
   }
 
@@ -650,7 +880,8 @@ export class NightLightingSystem {
     this.elapsed += dt;
 
     let fixtureChanged = false;
-    for (const light of this.scenarioLights) {
+    for (let i = 0; i < this.scenarioLights.length; i++) {
+      const light = this.scenarioLights[i];
       if (light.status === 'flickering') {
         light.flickerTimer -= dt;
         light.sparkTimer -= dt;
@@ -744,7 +975,9 @@ export class NightLightingSystem {
     cam: Phaser.Cameras.Scene2D.Camera,
     params: NightRenderParams,
   ): void {
+    this.lastGameMode = params.gameMode;
     this.lastAcidRainDarker = this.enabled && params.acidRainActive;
+    this.lastFlaresRef = params.flares;
 
     const targetAmbient = params.acidRainActive ? ACID_RAIN_NIGHT_ALPHA : CLEAR_NIGHT_ALPHA;
     this.ambientAlpha = Phaser.Math.Linear(this.ambientAlpha, targetAmbient, Math.min(1, dt * 3.5));
@@ -791,15 +1024,20 @@ export class NightLightingSystem {
     this.playerPovWeight = Phaser.Math.Linear(this.playerPovWeight, targetPlayerPov, povLerp);
     this.enemyPovWeight = Phaser.Math.Linear(this.enemyPovWeight, targetEnemyPov, povLerp);
 
-    const activeProjs = params.projectiles.filter((p) => p.active);
+    const activeProjs = this.activeProjsScratch;
+    activeProjs.length = 0;
+    for (let i = 0; i < params.projectiles.length; i++) {
+      const pr = params.projectiles[i];
+      if (pr.active) activeProjs.push(pr);
+    }
     this.lastShellLightsCount = activeProjs.length;
 
     if (!this.enabled) {
       this.darknessRT.setVisible(false);
       this.fixtureGfx.setVisible(false);
       this.hideAllGlows();
-      for (const h of this.shellHighlights) {
-        h.setVisible(false);
+      for (let i = 0; i < this.shellHighlights.length; i++) {
+        this.shellHighlights[i].setVisible(false);
       }
       return;
     }
@@ -808,8 +1046,6 @@ export class NightLightingSystem {
     this.fixtureGfx.setVisible(true);
 
     // Compute exact CURRENT-frame camera world bounds directly from scrollX/scrollY/zoom
-    // (cam.worldView is only updated in cam.preRender() AFTER scene.update(), so reading it
-    // here caused 1-frame lag and exposed bright strips along the top/left edges during fast pans).
     const zoomX = cam.zoomX || cam.zoom || 1;
     const zoomY = cam.zoomY || cam.zoom || 1;
     const clampedScrollX = cam.useBounds ? cam.clampX(cam.scrollX) : cam.scrollX;
@@ -827,13 +1063,13 @@ export class NightLightingSystem {
 
     this.darknessRT.setPosition(viewX, viewY).setDisplaySize(viewW, viewH);
 
-    const sx = LIGHT_TEX_W / viewW;
-    const sy = LIGHT_TEX_H / viewH;
-    const toX = (wx: number) => (wx - viewX) * sx;
-    const toY = (wy: number) => (wy - viewY) * sy;
+    const sx = this.lightTexW / viewW;
+    const sy = this.lightTexH / viewH;
 
     const rt = this.darknessRT;
+    const cfg = this.stampCfg;
     let glowIdx = 0;
+    this.washQueueLen = 0;
 
     // 1. Fill ambient night darkness on GPU RenderTexture
     rt.clear();
@@ -842,13 +1078,15 @@ export class NightLightingSystem {
     // Acid rain slightly dampens light reach for heavier storm atmosphere
     const rainReachMult = params.acidRainActive ? 0.88 : 1.0;
 
-    // 2. Active Tank POV Perception (dim, cold slate-blue spatial awareness drawn BEFORE real spotlights
-    //    so warm tower/tunnel spotlights always shine over and dominate the POV perception)
+    // === PASS 1: ALL ERASE CUTOUT STAMPS (single WebGL texture + single ERASE blend batch) ===
+    cfg.blendMode = Phaser.BlendModes.ERASE;
+
+    // 2. Active Tank POV Perception cutouts (washes queued for Pass 2)
     if (this.playerPovWeight > 0.02 && params.player.hp > 0) {
       this.stampTankPovPerception(
         rt,
-        toX(params.player.x),
-        toY(params.player.y - 24),
+        (params.player.x - viewX) * sx,
+        (params.player.y - 24 - viewY) * sy,
         sx,
         sy,
         this.playerPovWeight,
@@ -858,8 +1096,8 @@ export class NightLightingSystem {
     if (this.enemyPovWeight > 0.02 && params.enemy.hp > 0) {
       this.stampTankPovPerception(
         rt,
-        toX(params.enemy.x),
-        toY(params.enemy.y - 24),
+        (params.enemy.x - viewX) * sx,
+        (params.enemy.y - 24 - viewY) * sy,
         sx,
         sy,
         this.enemyPovWeight,
@@ -867,8 +1105,9 @@ export class NightLightingSystem {
       );
     }
 
-    // 3. Scenario downward light cones (towers & tunnels) — pre-baked 5-layer feathered radial falloff
-    for (const light of this.scenarioLights) {
+    // 3. Scenario downward light cones (towers & tunnels)
+    for (let i = 0; i < this.scenarioLights.length; i++) {
+      const light = this.scenarioLights[i];
       if (light.status === 'destroyed' || light.intensity <= 0.02) continue;
 
       const lenWorld = light.coneLength * rainReachMult;
@@ -887,10 +1126,10 @@ export class NightLightingSystem {
         continue;
       }
 
-      const lx = toX(light.x);
-      const ly = toY(light.y);
-      const botCx = toX(botWorldX);
-      const botY = toY(botWorldY);
+      const lx = (light.x - viewX) * sx;
+      const ly = (light.y - viewY) * sy;
+      const botCx = (botWorldX - viewX) * sx;
+      const botY = (botWorldY - viewY) * sy;
       const halfSpreadTex = halfSpreadWorld * sx;
       const coneRadiusTex = Math.hypot(botCx - lx, botY - ly);
       const centerAngleTex = Math.atan2(botY - ly, botCx - lx);
@@ -899,42 +1138,39 @@ export class NightLightingSystem {
       const peakCut = (light.kind === 'tunnel' ? 0.88 : 0.84) * inten;
 
       // A. Single GPU stamp of pre-baked 5-layer feathered cone cutout
-      rt.stamp(STAMP_CONE_CUT, undefined, lx, ly, {
-        alpha: peakCut,
-        originX: 0.5,
-        originY: 0,
-        rotation: centerAngleTex - Math.PI * 0.5,
-        scaleX: halfSpreadTex / CONE_BASE_HALF_W,
-        scaleY: coneRadiusTex / CONE_BASE_RADIUS,
-        blendMode: Phaser.BlendModes.ERASE,
-      });
+      cfg.alpha = peakCut;
+      cfg.originX = 0.5;
+      cfg.originY = 0;
+      cfg.rotation = centerAngleTex - Math.PI * 0.5;
+      cfg.scaleX = halfSpreadTex / CONE_BASE_HALF_W;
+      cfg.scaleY = coneRadiusTex / CONE_BASE_RADIUS;
+      rt.stamp(LIGHT_ATLAS_KEY, FRAME_CONE_CUT, lx, ly, cfg);
 
       // B. Soft radial bulb halo right around the lamp fixture
       const bulbR = light.kind === 'tunnel' ? 46 : 42;
-      rt.stamp(STAMP_RADIAL_CUT, undefined, lx, ly, {
-        alpha: Math.min(1, 0.9 * inten),
-        scaleX: (bulbR * sx) / RADIAL_BASE_R,
-        scaleY: (bulbR * sy) / RADIAL_BASE_R,
-        blendMode: Phaser.BlendModes.ERASE,
-      });
+      cfg.alpha = Math.min(1, 0.9 * inten);
+      cfg.originX = 0.5;
+      cfg.originY = 0.5;
+      cfg.rotation = 0;
+      cfg.scaleX = (bulbR * sx) / RADIAL_BASE_R;
+      cfg.scaleY = (bulbR * sy) / RADIAL_BASE_R;
+      rt.stamp(LIGHT_ATLAS_KEY, FRAME_RADIAL_CUT, lx, ly, cfg);
 
       // C. Properly-scaled elliptical floor pool for tunnel lamps only
       if (light.kind === 'tunnel') {
         const poolRWorld = halfSpreadWorld * 0.88;
-        const poolY = toY(botWorldY - 8);
-        rt.stamp(STAMP_RADIAL_CUT, undefined, botCx, poolY, {
-          alpha: 0.46 * inten,
-          scaleX: (poolRWorld * sx) / RADIAL_BASE_R,
-          scaleY: (poolRWorld * 0.4 * sy) / RADIAL_BASE_R,
-          blendMode: Phaser.BlendModes.ERASE,
-        });
+        const poolY = (botWorldY - 8 - viewY) * sy;
+        cfg.alpha = 0.46 * inten;
+        cfg.scaleX = (poolRWorld * sx) / RADIAL_BASE_R;
+        cfg.scaleY = (poolRWorld * 0.4 * sy) / RADIAL_BASE_R;
+        rt.stamp(LIGHT_ATLAS_KEY, FRAME_RADIAL_CUT, botCx, poolY, cfg);
       }
 
       // D. Volumetric warm sodium-amber cone beam as world-space additive sprite
       const coneRadiusWorld = Math.hypot(tiltWorld, lenWorld);
       const centerAngleWorld = Math.atan2(lenWorld, tiltWorld);
       const beamAlpha = (light.kind === 'tunnel' ? 0.15 : 0.16) * inten;
-      const beamImg = this.acquireGlowSprite(glowIdx++, STAMP_CONE_BEAM);
+      const beamImg = this.acquireGlowSprite(glowIdx++, FRAME_CONE_BEAM);
       beamImg
         .setVisible(true)
         .clearTint()
@@ -945,7 +1181,7 @@ export class NightLightingSystem {
         .setAlpha(beamAlpha);
 
       // Warm bulb bloom
-      const bloomImg = this.acquireGlowSprite(glowIdx++, STAMP_BULB_BLOOM);
+      const bloomImg = this.acquireGlowSprite(glowIdx++, FRAME_BULB_BLOOM);
       const bloomScale = 20 / RADIAL_BASE_R;
       bloomImg
         .setVisible(true)
@@ -957,34 +1193,93 @@ export class NightLightingSystem {
         .setAlpha(0.52 * inten);
     }
 
-    // 4. Flying Shell Moving Lights (subtle, low-saturation shell-tinted ambient pool + gentle colored halo)
-    for (const pr of activeProjs) {
-      const px = toX(pr.x);
-      const py = toY(pr.y);
+    // 4. Flying Shell Moving Lights (ERASE cutouts now, washes queued for Pass 2)
+    cfg.originX = 0.5;
+    cfg.originY = 0.5;
+    cfg.rotation = 0;
+    for (let i = 0; i < activeProjs.length; i++) {
+      const pr = activeProjs[i];
+      const px = (pr.x - viewX) * sx;
+      const py = (pr.y - viewY) * sy;
+      if (pr.shellType === 'flare') {
+        const flicker = this.computeFlareFlicker(this.elapsed, pr.age * 2.4 + 0.7, false);
+        const radWorld = 390 * rainReachMult * flicker.radiusMult;
+        const washFrame = getShellWashFrame('flare');
+        const haloFrame = getShellHaloFrame('flare');
+
+        // Large darkness cutout revealing battlefield around flying flare
+        cfg.alpha = Math.min(0.95, 0.84 * flicker.intensity);
+        cfg.scaleX = (radWorld * sx) / RADIAL_BASE_R;
+        cfg.scaleY = (radWorld * sy) / RADIAL_BASE_R;
+        rt.stamp(LIGHT_ATLAS_KEY, FRAME_RADIAL_CUT, px, py, cfg);
+
+        // Queue rich crimson-red atmospheric wash for Pass 2
+        this.queueWashStamp(
+          washFrame,
+          px,
+          py,
+          (radWorld * 0.96 * sx) / RADIAL_BASE_R,
+          (radWorld * 0.96 * sy) / RADIAL_BASE_R,
+          Math.min(0.65, 0.44 * flicker.intensity),
+        );
+
+        // Large red additive halo
+        const haloImg = this.acquireGlowSprite(glowIdx++, haloFrame);
+        const haloScale = (radWorld * 0.9) / RADIAL_BASE_R;
+        haloImg
+          .setVisible(true)
+          .clearTint()
+          .setOrigin(0.5, 0.5)
+          .setPosition(pr.x, pr.y)
+          .setRotation(0)
+          .setScale(haloScale, haloScale)
+          .setAlpha(Math.min(0.55, 0.34 * flicker.intensity));
+
+        // Hot burning flare core bloom
+        const coreImg = this.acquireGlowSprite(glowIdx++, FRAME_GLOW_HALO);
+        const coreScale = (26 * flicker.radiusMult) / RADIAL_BASE_R;
+        coreImg
+          .setVisible(true)
+          .setTint(0xff6b5a)
+          .setOrigin(0.5, 0.5)
+          .setPosition(pr.x, pr.y)
+          .setRotation(0)
+          .setScale(coreScale, coreScale)
+          .setAlpha(Math.min(0.88, 0.72 * flicker.intensity));
+        continue;
+      }
+
       const baseR = pr.isBomblet ? 104 : pr.shellType === 'acid' ? 160 : 150;
       const radWorld = baseR * rainReachMult;
-      const washKey = getShellWashStampKey(pr.shellType);
-      const haloKey = getShellHaloStampKey(pr.shellType);
+      const customOwner = this.getCustomHeOwner(pr.shellType, pr.owner);
+      const washFrame =
+        customOwner === 'player'
+          ? FRAME_PLAYER_HE_WASH
+          : customOwner === 'p2'
+            ? FRAME_P2_HE_WASH
+            : getShellWashFrame(pr.shellType);
+      const haloFrame =
+        customOwner === 'player'
+          ? FRAME_PLAYER_HE_HALO
+          : customOwner === 'p2'
+            ? FRAME_P2_HE_HALO
+            : getShellHaloFrame(pr.shellType);
 
-      // Soft ambient darkness cutout (reveals nearby silhouettes without flattening night contrast)
-      rt.stamp(STAMP_RADIAL_CUT, undefined, px, py, {
-        alpha: pr.isBomblet ? 0.2 : 0.34,
-        scaleX: (radWorld * sx) / RADIAL_BASE_R,
-        scaleY: (radWorld * sy) / RADIAL_BASE_R,
-        blendMode: Phaser.BlendModes.ERASE,
-      });
+      cfg.alpha = pr.isBomblet ? 0.2 : 0.34;
+      cfg.scaleX = (radWorld * sx) / RADIAL_BASE_R;
+      cfg.scaleY = (radWorld * sy) / RADIAL_BASE_R;
+      rt.stamp(LIGHT_ATLAS_KEY, FRAME_RADIAL_CUT, px, py, cfg);
 
-      // Subtle shell-colored atmospheric wash inside the darkness layer (tints the revealed pool
-      // to match the shell's type without adding harsh brightness or washing out contrast)
-      rt.stamp(washKey, undefined, px, py, {
-        alpha: pr.isBomblet ? 0.14 : 0.22,
-        scaleX: (radWorld * 0.96 * sx) / RADIAL_BASE_R,
-        scaleY: (radWorld * 0.96 * sy) / RADIAL_BASE_R,
-        blendMode: Phaser.BlendModes.NORMAL,
-      });
+      this.queueWashStamp(
+        washFrame,
+        px,
+        py,
+        (radWorld * 0.96 * sx) / RADIAL_BASE_R,
+        (radWorld * 0.96 * sy) / RADIAL_BASE_R,
+        pr.isBomblet ? 0.14 : 0.22,
+      );
 
-      // Gentle shell-tinted additive halo (restrained alpha prevents scatter bomblet blow-out)
-      const haloImg = this.acquireGlowSprite(glowIdx++, haloKey);
+      const haloImg = this.acquireGlowSprite(glowIdx++, haloFrame);
       const haloScale = (radWorld * 0.88) / RADIAL_BASE_R;
       haloImg
         .setVisible(true)
@@ -996,28 +1291,163 @@ export class NightLightingSystem {
         .setAlpha(pr.isBomblet ? 0.08 : 0.16);
     }
 
+    // 4b. Planted Burning Flares
+    for (let i = 0; i < params.flares.length; i++) {
+      const flare = params.flares[i];
+      if (flare.roundsLeft <= 0) continue;
+      const isFinalRound = flare.roundsLeft === 1;
+      const flicker = this.computeFlareFlicker(this.elapsed, flare.phaseOffset, isFinalRound);
+      const radWorld = 415 * rainReachMult * flicker.radiusMult;
+
+      // Skip far off-screen flares
+      if (
+        flare.x + radWorld < viewX ||
+        flare.x - radWorld > viewX + viewW ||
+        flare.y + radWorld < viewY ||
+        flare.y - radWorld > viewY + viewH
+      ) {
+        continue;
+      }
+
+      const fx = (flare.x - viewX) * sx;
+      const fy = (flare.y - viewY) * sy;
+      const washFrame = getShellWashFrame('flare');
+      const haloFrame = getShellHaloFrame('flare');
+
+      cfg.alpha = Math.min(0.95, 0.86 * flicker.intensity);
+      cfg.scaleX = (radWorld * sx) / RADIAL_BASE_R;
+      cfg.scaleY = (radWorld * sy) / RADIAL_BASE_R;
+      rt.stamp(LIGHT_ATLAS_KEY, FRAME_RADIAL_CUT, fx, fy, cfg);
+
+      this.queueWashStamp(
+        washFrame,
+        fx,
+        fy,
+        (radWorld * 0.96 * sx) / RADIAL_BASE_R,
+        (radWorld * 0.96 * sy) / RADIAL_BASE_R,
+        Math.min(0.65, 0.46 * flicker.intensity),
+      );
+
+      const haloImg = this.acquireGlowSprite(glowIdx++, haloFrame);
+      const haloScale = (radWorld * 0.92) / RADIAL_BASE_R;
+      haloImg
+        .setVisible(true)
+        .clearTint()
+        .setOrigin(0.5, 0.5)
+        .setPosition(flare.x, flare.y)
+        .setRotation(0)
+        .setScale(haloScale, haloScale)
+        .setAlpha(Math.min(0.55, 0.36 * flicker.intensity));
+
+      const coreImg = this.acquireGlowSprite(glowIdx++, FRAME_GLOW_HALO);
+      const coreScale = (28 * flicker.radiusMult) / RADIAL_BASE_R;
+      coreImg
+        .setVisible(true)
+        .setTint(0xff6452)
+        .setOrigin(0.5, 0.5)
+        .setPosition(flare.x, flare.y - 2)
+        .setRotation(0)
+        .setScale(coreScale, coreScale)
+        .setAlpha(Math.min(0.9, (isFinalRound ? 0.62 : 0.74) * flicker.intensity));
+    }
+
     // 5. Explosion & Muzzle Flash Lights
-    for (const fl of this.flashLights) {
+    for (let i = 0; i < this.flashLights.length; i++) {
+      const fl = this.flashLights[i];
       const t = Phaser.Math.Clamp(fl.age / Math.max(0.01, fl.duration), 0, 1);
-      // Fast rise, smooth exponential fade
-      const envelope = t < 0.08 ? t / 0.08 : Math.pow(1 - (t - 0.08) / 0.92, 1.75);
+
+      let envelope: number;
+      let coreEnvelope: number;
+      let radWorld: number;
+
+      if (fl.kind === 'explosion') {
+        // Organic fire-flicker while the explosion fireball burns
+        const flickerWave =
+          Math.sin(this.elapsed * 28 + fl.phaseOffset) * 0.04 +
+          Math.sin(this.elapsed * 53 + fl.phaseOffset * 1.9) * 0.025;
+        const flickerMult = 1 + flickerWave;
+
+        if (t < 0.05) {
+          // Instant ignition rise
+          envelope = 0.48 + 0.52 * (t / 0.05);
+        } else if (t < 0.54) {
+          // Sustained bright fireball plateau with subtle fire flicker
+          const plateauU = (t - 0.05) / 0.49;
+          envelope = Phaser.Math.Clamp((1.0 - 0.2 * plateauU) * flickerMult, 0, 1.04);
+        } else {
+          // Smooth dissipation as the fireball breaks into glowing embers and smoke
+          const fadeU = (t - 0.54) / 0.46;
+          envelope = Phaser.Math.Clamp(0.8 * Math.pow(1 - fadeU, 1.35) * flickerMult, 0, 1);
+        }
+
+        // White-hot core cools slightly faster than the warm orange surround
+        coreEnvelope = Math.pow(Phaser.Math.Clamp(envelope, 0, 1), 1.35);
+
+        // Rapid blast expansion, held wide while burning, then gentle contraction as embers cool
+        const radiusFactor =
+          t < 0.14
+            ? 0.55 + 0.45 * (t / 0.14)
+            : t <= 0.58
+              ? 1.0
+              : 1.0 - 0.28 * ((t - 0.58) / 0.42);
+        const blastRainMult = params.acidRainActive ? 0.93 : 1.0;
+        radWorld = fl.maxRadius * radiusFactor * (1 + flickerWave * 0.45) * blastRainMult;
+      } else {
+        // Snappy muzzle flash: fast rise, quick exponential decay
+        envelope = t < 0.08 ? t / 0.08 : Math.pow(1 - (t - 0.08) / 0.92, 1.75);
+        coreEnvelope = envelope;
+        radWorld = fl.maxRadius * (0.45 + 0.55 * Math.min(1, t * 4.5));
+      }
+
       const strength = fl.peakStrength * envelope;
       if (strength <= 0.01) continue;
 
-      const fx = toX(fl.x);
-      const fy = toY(fl.y);
-      const radWorld = fl.maxRadius * (0.45 + 0.55 * Math.min(1, t * 4.5));
+      // Skip off-screen flash lights to keep GPU stamping lean
+      if (
+        fl.x + radWorld < viewX ||
+        fl.x - radWorld > viewX + viewW ||
+        fl.y + radWorld < viewY ||
+        fl.y - radWorld > viewY + viewH
+      ) {
+        continue;
+      }
 
-      rt.stamp(STAMP_RADIAL_CUT, undefined, fx, fy, {
-        alpha: Math.min(1, strength * 1.05),
-        scaleX: (radWorld * sx) / RADIAL_BASE_R,
-        scaleY: (radWorld * sy) / RADIAL_BASE_R,
-        blendMode: Phaser.BlendModes.ERASE,
-      });
+      const fx = (fl.x - viewX) * sx;
+      const fy = (fl.y - viewY) * sy;
 
-      const outerKey = getShellHaloStampKey(fl.shellType);
-      const outerImg = this.acquireGlowSprite(glowIdx++, outerKey);
-      const outerScale = (radWorld * 0.82) / RADIAL_BASE_R;
+      cfg.alpha = Math.min(1, strength * (fl.kind === 'explosion' ? 1.12 : 1.05));
+      cfg.scaleX = (radWorld * sx) / RADIAL_BASE_R;
+      cfg.scaleY = (radWorld * sy) / RADIAL_BASE_R;
+      rt.stamp(LIGHT_ATLAS_KEY, FRAME_RADIAL_CUT, fx, fy, cfg);
+
+      const customOwner = this.getCustomHeOwner(fl.shellType, fl.owner);
+      const outerWashFrame =
+        customOwner === 'player'
+          ? FRAME_PLAYER_HE_WASH
+          : customOwner === 'p2'
+            ? FRAME_P2_HE_WASH
+            : getShellWashFrame(fl.shellType);
+      const outerFrame =
+        customOwner === 'player'
+          ? FRAME_PLAYER_HE_HALO
+          : customOwner === 'p2'
+            ? FRAME_P2_HE_HALO
+            : getShellHaloFrame(fl.shellType);
+
+      // Warm atmospheric firelight wash queued into Pass 2 (zero extra draw passes)
+      if (fl.kind === 'explosion') {
+        this.queueWashStamp(
+          outerWashFrame,
+          fx,
+          fy,
+          (radWorld * 0.98 * sx) / RADIAL_BASE_R,
+          (radWorld * 0.98 * sy) / RADIAL_BASE_R,
+          Math.min(0.42, 0.34 * strength),
+        );
+      }
+
+      const outerImg = this.acquireGlowSprite(glowIdx++, outerFrame);
+      const outerScale = (radWorld * (fl.kind === 'explosion' ? 0.88 : 0.82)) / RADIAL_BASE_R;
       outerImg
         .setVisible(true)
         .clearTint()
@@ -1025,10 +1455,11 @@ export class NightLightingSystem {
         .setPosition(fl.x, fl.y)
         .setRotation(0)
         .setScale(outerScale, outerScale)
-        .setAlpha(Math.min(1, 0.52 * strength));
+        .setAlpha(Math.min(0.6, (fl.kind === 'explosion' ? 0.46 : 0.52) * strength));
 
-      const coreImg = this.acquireGlowSprite(glowIdx++, STAMP_GLOW_HALO);
-      const coreScale = (radWorld * 0.34) / RADIAL_BASE_R;
+      const coreStrength = fl.peakStrength * coreEnvelope;
+      const coreImg = this.acquireGlowSprite(glowIdx++, FRAME_GLOW_HALO);
+      const coreScale = (radWorld * (fl.kind === 'explosion' ? 0.36 : 0.34)) / RADIAL_BASE_R;
       coreImg
         .setVisible(true)
         .clearTint()
@@ -1036,7 +1467,22 @@ export class NightLightingSystem {
         .setPosition(fl.x, fl.y)
         .setRotation(0)
         .setScale(coreScale, coreScale)
-        .setAlpha(Math.min(1, 0.65 * strength));
+        .setAlpha(Math.min(0.75, (fl.kind === 'explosion' ? 0.62 : 0.65) * coreStrength));
+    }
+
+    // === PASS 2: ALL NORMAL WASH STAMPS (single WebGL texture + single NORMAL blend batch) ===
+    if (this.washQueueLen > 0) {
+      cfg.blendMode = Phaser.BlendModes.NORMAL;
+      cfg.originX = 0.5;
+      cfg.originY = 0.5;
+      cfg.rotation = 0;
+      for (let i = 0; i < this.washQueueLen; i++) {
+        const w = this.washQueue[i];
+        cfg.alpha = w.alpha;
+        cfg.scaleX = w.scaleX;
+        cfg.scaleY = w.scaleY;
+        rt.stamp(LIGHT_ATLAS_KEY, w.frame, w.x, w.y, cfg);
+      }
     }
 
     // Hide any unused pooled additive glow sprites
@@ -1054,7 +1500,8 @@ export class NightLightingSystem {
   private syncShellHighlights(activeProjs: ProjectileState[]): void {
     for (let i = 0; i < activeProjs.length; i++) {
       const pr = activeProjs[i];
-      const texKey = this.ensureShellHighlightTexture(pr.shellType);
+      const customOwner = this.getCustomHeOwner(pr.shellType, pr.owner);
+      const texKey = this.ensureShellHighlightTexture(pr.shellType, customOwner);
       if (!texKey) continue;
 
       let img = this.shellHighlights[i];
@@ -1087,13 +1534,27 @@ export class NightLightingSystem {
     }
   }
 
-  private ensureShellHighlightTexture(shellType: ShellType): string | null {
-    const outKey = getShellHighlightTexKey(shellType);
+  private ensureShellHighlightTexture(
+    shellType: ShellType,
+    customOwner: 'player' | 'p2' | null = null,
+  ): string | null {
+    const outKey =
+      customOwner === 'player'
+        ? PLAYER_HE_HIGHLIGHT_KEY
+        : customOwner === 'p2'
+          ? P2_HE_HIGHLIGHT_KEY
+          : getShellHighlightTexKey(shellType);
     if (this.scene.textures.exists(outKey)) {
       return outKey;
     }
 
-    const srcKey = getShellSourceTexKey(shellType);
+    const srcKey =
+      customOwner === 'player' && this.scene.textures.exists('shell-he-custom')
+        ? 'shell-he-custom'
+        : customOwner === 'p2' && this.scene.textures.exists('shell-he-custom-p2')
+          ? 'shell-he-custom-p2'
+          : getShellSourceTexKey(shellType);
+    const useCustomHe = customOwner !== null;
     if (!this.scene.textures.exists(srcKey)) {
       return null;
     }
@@ -1139,11 +1600,14 @@ export class NightLightingSystem {
         let specLift = 0;
 
         if (shellType === 'he') {
-          // Rich glowing orange-amber nose band
-          if (nx >= 0.65 && nx <= 0.85 && r > 155 && g > 70) {
-            brightnessMult = 1.12;
-            satBoost = 1.24;
-            specLift = ny < 0.42 ? 0.12 : 0.03;
+          // Rich glowing nose band (supports custom HE shell hues)
+          const isHeNoseBand = useCustomHe
+            ? nx >= 0.65 && nx <= 0.85 && (chroma > 0.22 || lum > 0.52)
+            : nx >= 0.65 && nx <= 0.85 && r > 155 && g > 70;
+          if (isHeNoseBand) {
+            brightnessMult = 1.14;
+            satBoost = 1.26;
+            specLift = ny < 0.42 ? 0.14 : 0.04;
           } else if (nx <= 0.18 && r > 115 && g > 85) {
             // Warm gleaming brass base rim
             brightnessMult = 1.06;
@@ -1188,6 +1652,21 @@ export class NightLightingSystem {
             brightnessMult = 1.04;
             satBoost = 1.04;
             specLift = 0.1;
+          }
+        } else if (shellType === 'flare') {
+          // Vivid burning crimson-red nose flame & red hazard bands
+          if (nx >= 0.72 && r > 150) {
+            brightnessMult = 1.2;
+            satBoost = 1.28;
+            specLift = lum > 0.72 ? 0.16 : 0.04;
+          } else if (r > 130 && r > g * 1.45 && r > b * 1.45) {
+            brightnessMult = 1.1;
+            satBoost = 1.24;
+            specLift = 0.04;
+          } else if (ny < 0.4 && lum > 0.36) {
+            brightnessMult = 1.06;
+            satBoost = 1.05;
+            specLift = 0.12;
           }
         } else {
           // Acid: keep rich, saturated toxic neon-green canister & chartreuse tip (no white washout)
@@ -1252,22 +1731,25 @@ export class NightLightingSystem {
     const scaleY = (radiusWorld * sy) / RADIAL_BASE_R;
     const peakCutout = (rainReachMult < 1 ? 0.48 : 0.54) * weight;
 
-    rt.stamp(STAMP_POV_CUT, undefined, cx, cy, {
-      alpha: peakCutout,
-      scaleX,
-      scaleY,
-      blendMode: Phaser.BlendModes.ERASE,
-    });
+    const cfg = this.stampCfg;
+    cfg.originX = 0.5;
+    cfg.originY = 0.5;
+    cfg.rotation = 0;
+    cfg.scaleX = scaleX;
+    cfg.scaleY = scaleY;
+    cfg.alpha = peakCutout;
+    cfg.blendMode = Phaser.BlendModes.ERASE;
+    rt.stamp(LIGHT_ATLAS_KEY, FRAME_POV_CUT, cx, cy, cfg);
 
-    // Cool muted blue-slate perception wash (drawn into darkness layer, not additive glow,
-    // so it cools the warm scrapyard palette without reading as a physical light source)
-    const tintAlpha = (rainReachMult < 1 ? 0.24 : 0.28) * weight;
-    rt.stamp(STAMP_POV_TINT, undefined, cx, cy, {
-      alpha: tintAlpha,
+    // Queue cool muted blue-slate perception wash for Pass 2
+    this.queueWashStamp(
+      FRAME_POV_TINT,
+      cx,
+      cy,
       scaleX,
       scaleY,
-      blendMode: Phaser.BlendModes.NORMAL,
-    });
+      (rainReachMult < 1 ? 0.24 : 0.28) * weight,
+    );
   }
 
   public getDebugState(): NightLightingDebugState {
@@ -1280,6 +1762,14 @@ export class NightLightingSystem {
       else destroyedLightsCount += 1;
     }
 
+    const flaresDebug: FlareDebugState[] = this.lastFlaresRef.map((f) => ({
+      id: f.id,
+      x: Math.round(f.x),
+      y: Math.round(f.y),
+      roundsLeft: f.roundsLeft,
+      grounded: f.grounded,
+    }));
+
     return {
       enabled: this.enabled,
       ambientDarkness: Number((this.enabled ? this.ambientAlpha : 0).toFixed(3)),
@@ -1290,6 +1780,8 @@ export class NightLightingSystem {
       destroyedLightsCount,
       shellLightsCount: this.enabled ? this.lastShellLightsCount : 0,
       explosionLightsCount: this.enabled ? this.flashLights.length : 0,
+      flaresCount: flaresDebug.length,
+      flares: flaresDebug,
       povLightActive: this.enabled && (this.playerPovWeight > 0.05 || this.enemyPovWeight > 0.05),
       povLightOwner: this.enabled ? this.lastPovOwner : 'none',
       lights: this.scenarioLights.map((l) => ({

@@ -1134,6 +1134,255 @@
       background: linear-gradient(180deg, #9d8672 0%, #6d5a4b 100%);
     }
 
+    /* === HIDDEN CUSTOMIZATION BUTTON & MODAL === */
+    .title-cta-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 16px;
+    }
+    .title-cta-row .primary-btn {
+      margin-top: 0;
+    }
+    @keyframes customBtnPop {
+      0% { opacity: 0; transform: scale(0.75); }
+      70% { opacity: 1; transform: scale(1.06); }
+      100% { opacity: 1; transform: scale(1); }
+    }
+    .customize-unlock-btn {
+      min-width: 176px;
+      height: 48px;
+      padding: 0 20px;
+      background: linear-gradient(180deg, #34e0d2 0%, #179b96 100%);
+      border: 3px solid #102a29;
+      box-shadow:
+        0 0 0 1.5px rgba(168, 255, 247, 0.65) inset,
+        0 0 18px rgba(46, 211, 198, 0.42),
+        0 4px 12px rgba(0, 0, 0, 0.45);
+      border-radius: 8px;
+      font-size: 17px;
+      font-weight: 700;
+      color: #081c1b;
+      letter-spacing: 0.7px;
+      transition: filter 100ms ease, transform 70ms ease;
+    }
+    .customize-unlock-btn.just-unlocked {
+      animation: customBtnPop 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+    .customize-unlock-btn:hover { filter: brightness(1.09); }
+    .customize-unlock-btn:active { transform: scale(0.97); }
+
+    .hud-modal-backdrop.custom-bg {
+      background: rgba(12, 10, 9, 0.68);
+      z-index: 48;
+    }
+    .custom-modal-card {
+      width: min(660px, 100%);
+      border-color: #2ed3c6;
+      padding: 20px 24px;
+    }
+    .custom-modal-card .modal-title {
+      font-size: 28px;
+      color: #6df2e6;
+    }
+    .custom-player-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .custom-player-tab {
+      height: 36px;
+      padding: 0 10px;
+      background: rgba(38, 30, 25, 0.94);
+      border: 2px solid #5e4e41;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 700;
+      letter-spacing: 0.6px;
+      color: #c8bba8;
+      transition: border-color 110ms ease, background-color 110ms ease, color 110ms ease, box-shadow 110ms ease;
+    }
+    .custom-player-tab:hover {
+      background: rgba(52, 42, 34, 0.96);
+      border-color: #9e846c;
+    }
+    .custom-player-tab.active-p1 {
+      border-color: #5b9fe3;
+      background: linear-gradient(180deg, rgba(91, 159, 227, 0.28) 0%, rgba(22, 36, 52, 0.96) 100%);
+      color: #a6d4ff;
+      box-shadow: 0 0 10px rgba(91, 159, 227, 0.28);
+    }
+    .custom-player-tab.active-p2 {
+      border-color: #e46b56;
+      background: linear-gradient(180deg, rgba(228, 107, 86, 0.28) 0%, rgba(52, 24, 21, 0.96) 100%);
+      color: #ff9d8f;
+      box-shadow: 0 0 10px rgba(228, 107, 86, 0.28);
+    }
+    .custom-preview-stage {
+      margin-top: 10px;
+      width: 100%;
+      height: 118px;
+      border-radius: 9px;
+      border: 2px solid #4d6b68;
+      background: linear-gradient(180deg, #272226 0%, #3a3029 66%, #241c17 67%, #1a1410 100%);
+      box-shadow: 0 3px 12px rgba(0, 0, 0, 0.5) inset;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .custom-preview-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .custom-section {
+      margin-top: 12px;
+      text-align: left;
+    }
+    .custom-section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .custom-section-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #b8aba0;
+      letter-spacing: 1.2px;
+    }
+    .custom-section-val {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #6df2e6;
+      letter-spacing: 0.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .custom-model-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .custom-model-grid.two-cols {
+      grid-template-columns: repeat(2, 1fr);
+    }
+    .custom-model-btn {
+      padding: 6px 6px 7px;
+      background: rgba(38, 30, 25, 0.94);
+      border: 2px solid #5e4e41;
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      transition: border-color 110ms ease, background-color 110ms ease, transform 70ms ease;
+    }
+    .custom-model-btn:hover {
+      background: rgba(52, 42, 34, 0.96);
+      border-color: #9e846c;
+    }
+    .custom-model-btn:active {
+      transform: scale(0.97);
+    }
+    .custom-model-btn.selected {
+      border-color: #34e0d2;
+      background: linear-gradient(180deg, rgba(46, 211, 198, 0.22) 0%, rgba(28, 42, 41, 0.96) 100%);
+      box-shadow: 0 0 10px rgba(46, 211, 198, 0.26);
+    }
+    #hud-root .custom-model-thumb {
+      width: 96px;
+      height: 44px;
+      display: block;
+    }
+    .custom-model-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: #f2e6d4;
+      letter-spacing: 0.4px;
+    }
+    .custom-model-btn.selected .custom-model-name {
+      color: #8af8ee;
+    }
+    .custom-model-role {
+      font-size: 9.5px;
+      font-weight: 700;
+      color: #9c8c7e;
+      letter-spacing: 0.3px;
+    }
+    .custom-swatch-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .custom-swatch-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 6px;
+      border: 2px solid rgba(255, 255, 255, 0.22);
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+      transition: transform 80ms ease, border-color 100ms ease, box-shadow 100ms ease;
+      position: relative;
+    }
+    .custom-swatch-btn:hover {
+      transform: scale(1.08);
+      border-color: rgba(255, 255, 255, 0.65);
+    }
+    .custom-swatch-btn.selected {
+      border-color: #ffffff;
+      box-shadow: 0 0 0 2px #2ed3c6, 0 2px 8px rgba(0, 0, 0, 0.6);
+      transform: scale(1.08);
+    }
+    .custom-picker-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 8px 0 5px;
+      border-radius: 6px;
+      background: rgba(42, 33, 27, 0.94);
+      border: 1.5px solid #6e5a49;
+      cursor: pointer;
+    }
+    .custom-picker-wrap:hover {
+      border-color: #34e0d2;
+    }
+    .custom-color-input {
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    .custom-picker-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #dfd2c2;
+      letter-spacing: 0.5px;
+    }
+    .custom-footer-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      margin-top: 16px;
+      flex-wrap: wrap;
+    }
+    .custom-footer-row .secondary-btn {
+      width: 186px;
+      height: 44px;
+    }
+    .custom-footer-row .customize-unlock-btn {
+      min-width: 186px;
+      height: 44px;
+      font-size: 16px;
+    }
+
     /* === RESPONSIVE COMPACT / TABLET / EDITOR PANE === */
     @media (max-width: 1120px) {
       .hud-right {
@@ -1264,10 +1513,24 @@
       .volume-label, .volume-value { font-size: 11px; }
       .volume-slider { height: 22px; }
       .go-stats { margin-top: 8px; font-size: 12.5px; }
+      .title-cta-row { margin-top: 10px; gap: 8px; }
+      .customize-unlock-btn { height: 40px; min-width: 148px; font-size: 14.5px; padding: 0 14px; }
+      .custom-modal-card { padding: 12px 16px; }
+      .custom-modal-card .modal-title { font-size: 22px; }
+      .custom-preview-stage { height: 84px; margin-top: 8px; }
+      .custom-section { margin-top: 8px; }
+      .custom-model-thumb { width: 76px; height: 34px; }
+      .custom-model-role { display: none; }
+      .custom-swatch-btn { width: 26px; height: 26px; }
+      .custom-picker-wrap { height: 26px; }
+      .custom-footer-row { margin-top: 10px; gap: 8px; }
+      .custom-footer-row .secondary-btn,
+      .custom-footer-row .customize-unlock-btn { height: 36px; width: 156px; min-width: 156px; font-size: 13.5px; }
     }
 
     /* Portrait / narrow screens (< 680px wide) */
     @media (max-width: 680px) {
+      .custom-model-grid { grid-template-columns: repeat(2, 1fr); }
       .hud-center {
         position: static;
         transform: none;
@@ -1288,6 +1551,9 @@
         display: grid;
         grid-template-columns: repeat(4, 1fr);
         gap: 5px;
+      }
+      .weapon-bar.has-five {
+        grid-template-columns: repeat(5, 1fr);
       }
       .weapon-card {
         width: 100%;

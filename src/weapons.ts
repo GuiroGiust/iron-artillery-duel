@@ -28,7 +28,7 @@ export interface WeaponSpec {
   bombletCount: number;
 }
 
-export const WEAPON_ORDER: ShellType[] = ['he', 'scatter', 'ap', 'acid'];
+export const WEAPON_ORDER: ShellType[] = ['he', 'scatter', 'ap', 'acid', 'flare'];
 
 export const WEAPONS: Record<ShellType, WeaponSpec> = {
   he: {
@@ -135,6 +135,33 @@ export const WEAPONS: Record<ShellType, WeaponSpec> = {
     containerDirectDmg: 42,
     containerNearDmg: 32,
     containerEdgeDmg: 18,
+    penetrationBudget: 0,
+    boreRadius: 0,
+    bombletCount: 0,
+  },
+  flare: {
+    id: 'flare',
+    keyHint: '5',
+    name: 'FLARE',
+    shortTag: 'FLR',
+    subtitle: '4-RND LIGHT',
+    textureKey: 'shell-flare',
+    colorHex: '#ff4242',
+    colorNum: 0xff4242,
+    spriteScale: 0.105,
+    speedMultiplier: 0.9,
+    gravityScale: 0.56,
+    windFactor: 2.65,
+    craterRadius: 0,
+    directDamage: 0,
+    directRadius: 0,
+    splashMaxRange: 0,
+    minSplashDamage: 0,
+    maxSplashDamage: 0,
+    containerMaxRange: 0,
+    containerDirectDmg: 0,
+    containerNearDmg: 0,
+    containerEdgeDmg: 0,
     penetrationBudget: 0,
     boreRadius: 0,
     bombletCount: 0,

@@ -88,11 +88,22 @@ export interface BarrierSpec {
   levels?: number;
 }
 
+const SPAWN_TUNNEL_CLEARANCE = 58;
+
+const CHUNK_W = 256;
+const CHUNK_H = 1024;
+const CHUNK_COLS = WORLD_W / CHUNK_W; // 8
+const CHUNK_ROWS = WORLD_H / CHUNK_H; // 1
+
 export class DestructibleTerrain {
   private scene: Phaser.Scene;
   private mask: Uint8Array;
-  private canvasTex!: Phaser.Textures.CanvasTexture;
-  private sprite!: Phaser.GameObjects.Image;
+  private masterCanvas!: HTMLCanvasElement;
+  private masterCtx!: CanvasRenderingContext2D;
+  private terrainImageData!: ImageData;
+  private terrainPixels!: Uint8ClampedArray;
+  private chunkTextures: Phaser.Textures.CanvasTexture[] = [];
+  private chunkSprites: Phaser.GameObjects.Image[] = [];
   private tunnelBgGfx?: Phaser.GameObjects.Graphics;
   private initialHeights: Float32Array;
   private towers: TowerSpec[] = [];
@@ -102,8 +113,8 @@ export class DestructibleTerrain {
   private barrelSpots: { x: number; startY: number }[] = [];
   private supportSpecs: SupportSpec[] = [];
   private containerSpecs: ContainerSpec[] = [];
-  private playerSpawnX = 210;
-  private enemySpawnX = 1838;
+  private playerSpawnX = 327;
+  private enemySpawnX = 1721;
   private variantId: MapVariantId = 'scrap_canyon';
   private seedOffset = 0;
   private tilePixels: Uint8ClampedArray | null = null;
@@ -111,11 +122,132 @@ export class DestructibleTerrain {
   private tileH = 0;
   private undergroundCanvas: HTMLCanvasElement | null = null;
   private undergroundPixels: Uint8ClampedArray | null = null;
+  private revision = 0;
+  private readonly supportOffsets = [-0.72, -0.48, -0.24, 0, 0.24, 0.48, 0.72];
+  private readonly supportSamples = new Float64Array(7);
+
+  // Reusable scratch buffers for zero-alloc cratering & tread smoothing
+  private scratch2DCap = 0;
+  private scratchOldMask = new Uint8Array(0);
+  private scratchBufA = new Uint8Array(0);
+  private scratchBufB = new Uint8Array(0);
+  private scratchAirDist = new Uint8Array(0);
+  private scratchCarvedDist = new Uint8Array(0);
+
+  private scratch1DCap = 0;
+  private scratchSurfY = new Float32Array(0);
+  private scratchOrigSurfY = new Float32Array(0);
+  private scratchSmoothBuf = new Float32Array(0);
+  private scratchMaxDelta = new Float32Array(0);
+  private scratchOrigYInt = new Int32Array(0);
+  private scratchColMinY = new Int32Array(0);
+  private scratchColMaxY = new Int32Array(0);
+  private scratchRefreshMinY = new Int32Array(0);
+  private scratchRefreshMaxY = new Int32Array(0);
+  private scratchLocked = new Uint8Array(0);
+  private scratchHasSurf = new Uint8Array(0);
+  private scratchColChanged = new Uint8Array(0);
+  private scratchRefreshCol = new Uint8Array(0);
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
     this.mask = new Uint8Array(WORLD_W * WORLD_H);
     this.initialHeights = new Float32Array(WORLD_W);
+    this.masterCanvas = document.createElement('canvas');
+    this.masterCanvas.width = WORLD_W;
+    this.masterCanvas.height = WORLD_H;
+    this.masterCtx = this.masterCanvas.getContext('2d', { willReadFrequently: true })!;
+  }
+
+  private ensureScratch2D(size: number): void {
+    if (size <= this.scratch2DCap) return;
+    const nextCap = Math.max(size, this.scratch2DCap * 2, 65536);
+    this.scratch2DCap = nextCap;
+    this.scratchOldMask = new Uint8Array(nextCap);
+    this.scratchBufA = new Uint8Array(nextCap);
+    this.scratchBufB = new Uint8Array(nextCap);
+    this.scratchAirDist = new Uint8Array(nextCap);
+    this.scratchCarvedDist = new Uint8Array(nextCap);
+  }
+
+  private ensureScratch1D(len: number): void {
+    if (len <= this.scratch1DCap) return;
+    const nextCap = Math.max(len, this.scratch1DCap * 2, 512);
+    this.scratch1DCap = nextCap;
+    this.scratchSurfY = new Float32Array(nextCap);
+    this.scratchOrigSurfY = new Float32Array(nextCap);
+    this.scratchSmoothBuf = new Float32Array(nextCap);
+    this.scratchMaxDelta = new Float32Array(nextCap);
+    this.scratchOrigYInt = new Int32Array(nextCap);
+    this.scratchColMinY = new Int32Array(nextCap);
+    this.scratchColMaxY = new Int32Array(nextCap);
+    this.scratchRefreshMinY = new Int32Array(nextCap);
+    this.scratchRefreshMaxY = new Int32Array(nextCap);
+    this.scratchLocked = new Uint8Array(nextCap);
+    this.scratchHasSurf = new Uint8Array(nextCap);
+    this.scratchColChanged = new Uint8Array(nextCap);
+    this.scratchRefreshCol = new Uint8Array(nextCap);
+  }
+
+  public getRevision(): number {
+    return this.revision;
+  }
+
+  public updateChunkCulling(viewLeft: number, viewTop: number, viewRight: number, viewBottom: number): void {
+    const pad = 64;
+    const vl = viewLeft - pad;
+    const vt = viewTop - pad;
+    const vr = viewRight + pad;
+    const vb = viewBottom + pad;
+    for (let row = 0; row < CHUNK_ROWS; row++) {
+      const cy0 = row * CHUNK_H;
+      const cy1 = cy0 + CHUNK_H;
+      const rowVis = cy1 >= vt && cy0 <= vb;
+      for (let col = 0; col < CHUNK_COLS; col++) {
+        const idx = row * CHUNK_COLS + col;
+        const spr = this.chunkSprites[idx];
+        if (!spr) continue;
+        if (!rowVis) {
+          if (spr.visible) spr.setVisible(false);
+          continue;
+        }
+        const cx0 = col * CHUNK_W;
+        const cx1 = cx0 + CHUNK_W;
+        const vis = cx1 >= vl && cx0 <= vr;
+        if (spr.visible !== vis) {
+          spr.setVisible(vis);
+        }
+      }
+    }
+  }
+
+  private syncDirtyRectToChunks(x0: number, y0: number, x1: number, y1: number): void {
+    const c0 = Math.max(0, Math.floor(x0 / CHUNK_W));
+    const c1 = Math.min(CHUNK_COLS - 1, Math.floor(x1 / CHUNK_W));
+    const r0 = Math.max(0, Math.floor(y0 / CHUNK_H));
+    const r1 = Math.min(CHUNK_ROWS - 1, Math.floor(y1 / CHUNK_H));
+
+    for (let row = r0; row <= r1; row++) {
+      const chunkY = row * CHUNK_H;
+      const iy0 = Math.max(y0, chunkY);
+      const iy1 = Math.min(y1, chunkY + CHUNK_H - 1);
+      const ih = iy1 - iy0 + 1;
+      if (ih <= 0) continue;
+
+      for (let col = c0; col <= c1; col++) {
+        const chunkX = col * CHUNK_W;
+        const ix0 = Math.max(x0, chunkX);
+        const ix1 = Math.min(x1, chunkX + CHUNK_W - 1);
+        const iw = ix1 - ix0 + 1;
+        if (iw <= 0) continue;
+
+        const tex = this.chunkTextures[row * CHUNK_COLS + col];
+        if (!tex) continue;
+        const cctx = tex.getContext();
+        cctx.putImageData(this.terrainImageData, -chunkX, -chunkY, ix0, iy0, iw, ih);
+        tex.refresh();
+      }
+    }
   }
 
   public build(
@@ -127,22 +259,41 @@ export class DestructibleTerrain {
     this.generateLayout(seedOffset, this.variantId);
     this.populateMaskFromLayout();
 
-    if (this.scene.textures.exists('destructible-terrain')) {
-      this.canvasTex = this.scene.textures.get('destructible-terrain') as Phaser.Textures.CanvasTexture;
-    } else {
-      this.canvasTex = this.scene.textures.createCanvas('destructible-terrain', WORLD_W, WORLD_H)!;
+    // Ensure 16 power-of-two 256x512 chunk CanvasTextures exist
+    this.chunkTextures.length = 0;
+    for (let row = 0; row < CHUNK_ROWS; row++) {
+      for (let col = 0; col < CHUNK_COLS; col++) {
+        const idx = row * CHUNK_COLS + col;
+        const key = `destructible-terrain-c${idx}`;
+        const tex = this.scene.textures.exists(key)
+          ? (this.scene.textures.get(key) as Phaser.Textures.CanvasTexture)
+          : this.scene.textures.createCanvas(key, CHUNK_W, CHUNK_H)!;
+        this.chunkTextures.push(tex);
+      }
     }
 
     this.renderInitialCanvas();
     this.renderTunnelBackdrop();
+    this.revision++;
 
-    if (this.sprite) {
-      this.sprite.destroy();
+    for (let i = 0; i < this.chunkSprites.length; i++) {
+      this.chunkSprites[i].destroy();
     }
-    this.sprite = this.scene.add.image(0, 0, 'destructible-terrain').setOrigin(0, 0).setDepth(10);
+    this.chunkSprites.length = 0;
+
+    for (let row = 0; row < CHUNK_ROWS; row++) {
+      for (let col = 0; col < CHUNK_COLS; col++) {
+        const idx = row * CHUNK_COLS + col;
+        const spr = this.scene.add
+          .image(col * CHUNK_W, row * CHUNK_H, `destructible-terrain-c${idx}`)
+          .setOrigin(0, 0)
+          .setDepth(10);
+        this.chunkSprites.push(spr);
+      }
+    }
 
     return {
-      terrainSprite: this.sprite,
+      terrainSprite: this.chunkSprites[0],
       tunnelBg: this.tunnelBgGfx!,
     };
   }
@@ -228,15 +379,13 @@ export class DestructibleTerrain {
     const jitter = Math.round(Math.sin(seedOffset * 1.7) * 10);
     this.initRollingGround(688, seedOffset, 22, 12);
 
-    this.playerSpawnX = 210;
-    this.enemySpawnX = 1838;
     this.flattenGroundSpan(80, 315, 688, 56);
     this.flattenGroundSpan(1733, 1968, 688, 56);
 
     const leftTunX0 = 385 + jitter;
     const leftTunX1 = leftTunX0 + 165;
     const leftFloor = 688;
-    this.flattenGroundSpan(leftTunX0 - 34, leftTunX1 + 34, leftFloor, 36);
+    this.flattenGroundSpan(leftTunX0 - 116, leftTunX1 + 34, leftFloor, 36);
 
     const midTunX0 = 845;
     const midTunX1 = 1203;
@@ -247,7 +396,10 @@ export class DestructibleTerrain {
     const rightTunX0 = 1498 - jitter;
     const rightTunX1 = rightTunX0 + 165;
     const rightFloor = 688;
-    this.flattenGroundSpan(rightTunX0 - 34, rightTunX1 + 34, rightFloor, 36);
+    this.flattenGroundSpan(rightTunX0 - 34, rightTunX1 + 116, rightFloor, 36);
+
+    this.playerSpawnX = leftTunX0 - SPAWN_TUNNEL_CLEARANCE;
+    this.enemySpawnX = rightTunX1 + SPAWN_TUNNEL_CLEARANCE;
 
     const pileLeftX = Math.round((leftTunX1 + (midTunX0 - midRamp)) * 0.5) + 4;
     const pileLeftY = 738;
@@ -367,15 +519,13 @@ export class DestructibleTerrain {
     this.initRollingGround(684, seedOffset, 18, 10);
 
     // High outer ridges overlooking central basin
-    this.playerSpawnX = 196;
-    this.enemySpawnX = 1852;
     this.flattenGroundSpan(70, 298, 666, 44);
     this.flattenGroundSpan(1750, 1978, 666, 44);
 
     const leftTunX0 = 335 + jitter;
     const leftTunX1 = leftTunX0 + 170;
     const leftFloor = 674;
-    this.flattenGroundSpan(leftTunX0 - 28, leftTunX1 + 28, leftFloor, 34);
+    this.flattenGroundSpan(leftTunX0 - 116, leftTunX1 + 28, leftFloor, 34);
 
     const midTunX0 = 876;
     const midTunX1 = 1172;
@@ -385,7 +535,10 @@ export class DestructibleTerrain {
     const rightTunX0 = 1543 - jitter;
     const rightTunX1 = rightTunX0 + 170;
     const rightFloor = 674;
-    this.flattenGroundSpan(rightTunX0 - 28, rightTunX1 + 28, rightFloor, 34);
+    this.flattenGroundSpan(rightTunX0 - 28, rightTunX1 + 116, rightFloor, 34);
+
+    this.playerSpawnX = leftTunX0 - SPAWN_TUNNEL_CLEARANCE;
+    this.enemySpawnX = rightTunX1 + SPAWN_TUNNEL_CLEARANCE;
 
     // Flat inner courtyards for forward armor shields + collapsible container towers
     this.flattenGroundSpan(536, midTunX0 + 8, 716, 18);
@@ -501,15 +654,13 @@ export class DestructibleTerrain {
     const jitter = Math.round(Math.sin(seedOffset * 2.1) * 8);
     this.initRollingGround(704, seedOffset, 16, 8);
 
-    this.playerSpawnX = 205;
-    this.enemySpawnX = 1843;
     this.flattenGroundSpan(80, 315, 706, 48);
     this.flattenGroundSpan(1733, 1968, 706, 48);
 
     const leftTunX0 = 385 + jitter;
     const leftTunX1 = leftTunX0 + 165;
     const leftFloor = 702;
-    this.flattenGroundSpan(leftTunX0 - 30, leftTunX1 + 30, leftFloor, 34);
+    this.flattenGroundSpan(leftTunX0 - 116, leftTunX1 + 30, leftFloor, 34);
 
     // Wide central citadel bunker tunnel with thin terraced roof wings
     const midTunX0 = 808;
@@ -521,7 +672,10 @@ export class DestructibleTerrain {
     const rightTunX0 = 1498 - jitter;
     const rightTunX1 = rightTunX0 + 165;
     const rightFloor = 702;
-    this.flattenGroundSpan(rightTunX0 - 30, rightTunX1 + 30, rightFloor, 34);
+    this.flattenGroundSpan(rightTunX0 - 30, rightTunX1 + 116, rightFloor, 34);
+
+    this.playerSpawnX = leftTunX0 - SPAWN_TUNNEL_CLEARANCE;
+    this.enemySpawnX = rightTunX1 + SPAWN_TUNNEL_CLEARANCE;
 
     // Sunken courtyard bays between side tunnels and central citadel
     this.flattenGroundSpan(588, 704, 756, 20);
@@ -636,20 +790,21 @@ export class DestructibleTerrain {
     this.initRollingGround(658, seedOffset, 14, 8);
 
     // High loading docks on left & right overlooking a deep sunken scrap pit
-    this.playerSpawnX = 200;
-    this.enemySpawnX = 1848;
     this.flattenGroundSpan(70, 310, 656, 44);
     this.flattenGroundSpan(1738, 1978, 656, 44);
 
     const leftTunX0 = 355 + jitter;
     const leftTunX1 = leftTunX0 + 160;
     const leftFloor = 662;
-    this.flattenGroundSpan(leftTunX0 - 28, leftTunX1 + 24, leftFloor, 30);
+    this.flattenGroundSpan(leftTunX0 - 116, leftTunX1 + 24, leftFloor, 30);
 
     const rightTunX0 = 1533 - jitter;
     const rightTunX1 = rightTunX0 + 160;
     const rightFloor = 662;
-    this.flattenGroundSpan(rightTunX0 - 24, rightTunX1 + 28, rightFloor, 30);
+    this.flattenGroundSpan(rightTunX0 - 24, rightTunX1 + 116, rightFloor, 30);
+
+    this.playerSpawnX = leftTunX0 - SPAWN_TUNNEL_CLEARANCE;
+    this.enemySpawnX = rightTunX1 + SPAWN_TUNNEL_CLEARANCE;
 
     // Deep sunken scrap pit across the middle (x: 560..1488 at y = 746)
     const pitFloor = 746;
@@ -1162,7 +1317,7 @@ export class DestructibleTerrain {
   }
 
   private renderInitialCanvas(): void {
-    const ctx = this.canvasTex.getContext();
+    const ctx = this.masterCtx;
     ctx.clearRect(0, 0, WORLD_W, WORLD_H);
 
     const tileTex = this.scene.textures.get('terrain-tile');
@@ -1277,7 +1432,23 @@ export class DestructibleTerrain {
     ctx.fillStyle = '#201915';
     ctx.fillRect(0, BEDROCK_Y, WORLD_W, 1.5);
 
-    this.canvasTex.refresh();
+    // Capture persistent CPU pixel mirror once so cratering & smoothing never call getImageData()
+    this.terrainImageData = ctx.getImageData(0, 0, WORLD_W, WORLD_H);
+    this.terrainPixels = this.terrainImageData.data;
+
+    // Populate all 16 chunks from masterCanvas
+    for (let row = 0; row < CHUNK_ROWS; row++) {
+      const sy = row * CHUNK_H;
+      for (let col = 0; col < CHUNK_COLS; col++) {
+        const sx = col * CHUNK_W;
+        const tex = this.chunkTextures[row * CHUNK_COLS + col];
+        if (!tex) continue;
+        const cctx = tex.getContext();
+        cctx.clearRect(0, 0, CHUNK_W, CHUNK_H);
+        cctx.drawImage(this.masterCanvas, sx, sy, CHUNK_W, CHUNK_H, 0, 0, CHUNK_W, CHUNK_H);
+        tex.refresh();
+      }
+    }
   }
 
   private drawTunnelRoof(
@@ -1865,12 +2036,24 @@ export class DestructibleTerrain {
     return BEDROCK_Y;
   }
 
-  private medianOrMin(vals: number[]): number | null {
-    if (vals.length === 0) return null;
-    if (vals.length === 1) return vals[0];
-    const sorted = [...vals].sort((a, b) => a - b);
-    if (sorted.length === 2) return Math.min(sorted[0], sorted[1]);
-    return sorted[Math.floor(sorted.length / 2)];
+  private median3Opt(a: number, b: number, c: number): number {
+    // Values >= 0 are valid; -1 means null
+    const ha = a >= 0;
+    const hb = b >= 0;
+    const hc = c >= 0;
+    if (ha && hb && hc) {
+      if (a <= b) {
+        return b <= c ? b : a <= c ? c : a;
+      }
+      return a <= c ? a : b <= c ? c : b;
+    }
+    if (ha && hb) return a < b ? a : b;
+    if (ha && hc) return a < c ? a : c;
+    if (hb && hc) return b < c ? b : c;
+    if (ha) return a;
+    if (hb) return b;
+    if (hc) return c;
+    return -1;
   }
 
   /**
@@ -1885,19 +2068,29 @@ export class DestructibleTerrain {
     halfSpan: number,
     maxClimbUp = 38,
   ): { supported: boolean; groundY: number; slopeAngle: number } {
-    const offsets = [-0.72, -0.48, -0.24, 0, 0.24, 0.48, 0.72];
-    const samples: (number | null)[] = new Array(offsets.length);
-    const valid: number[] = [];
+    const offsets = this.supportOffsets;
+    const samples = this.supportSamples;
+    let minValid = Infinity;
+    let validCount = 0;
 
-    for (let i = 0; i < offsets.length; i++) {
-      const colX = Phaser.Math.Clamp(Math.round(centerX + halfSpan * offsets[i]), 0, WORLD_W - 1);
+    for (let i = 0; i < 7; i++) {
+      let colX = Math.round(centerX + halfSpan * offsets[i]);
+      if (colX < 0) colX = 0;
+      else if (colX >= WORLD_W) colX = WORLD_W - 1;
       const y = this.sampleWalkableColumn(colX, footY, maxClimbUp);
-      samples[i] = y;
-      if (y !== null) valid.push(y);
+      if (y !== null) {
+        samples[i] = y;
+        validCount++;
+        if (y < minValid) minValid = y;
+      } else {
+        samples[i] = -1;
+      }
     }
 
-    const midX = Phaser.Math.Clamp(Math.round(centerX), 0, WORLD_W - 1);
-    if (valid.length === 0) {
+    if (validCount === 0) {
+      let midX = Math.round(centerX);
+      if (midX < 0) midX = 0;
+      else if (midX >= WORLD_W) midX = WORLD_W - 1;
       const fallbackY = this.findSurfaceBelow(midX, footY);
       return {
         supported: fallbackY <= footY + 4.0,
@@ -1906,43 +2099,31 @@ export class DestructibleTerrain {
       };
     }
 
-    const leftVals: number[] = [];
-    for (let i = 0; i <= 2; i++) {
-      if (samples[i] !== null) leftVals.push(samples[i]!);
-    }
-    const midVals: number[] = [];
-    for (let i = 2; i <= 4; i++) {
-      if (samples[i] !== null) midVals.push(samples[i]!);
-    }
-    const rightVals: number[] = [];
-    for (let i = 4; i <= 6; i++) {
-      if (samples[i] !== null) rightVals.push(samples[i]!);
-    }
-
-    const leftY = this.medianOrMin(leftVals);
-    const midY = this.medianOrMin(midVals);
-    const rightY = this.medianOrMin(rightVals);
+    const leftY = this.median3Opt(samples[0], samples[1], samples[2]);
+    const midY = this.median3Opt(samples[2], samples[3], samples[4]);
+    const rightY = this.median3Opt(samples[4], samples[5], samples[6]);
 
     let supportY: number;
-    if (leftY !== null && rightY !== null) {
+    if (leftY >= 0 && rightY >= 0) {
       const chordY = (leftY + rightY) * 0.5;
-      supportY = midY !== null ? Math.min(chordY, midY + 2) : chordY;
+      supportY = midY >= 0 ? (chordY < midY + 2 ? chordY : midY + 2) : chordY;
     } else {
-      supportY = Math.min(...valid);
+      supportY = minValid;
     }
 
     const supported = supportY <= footY + 4.0;
 
     let slopeAngle = 0;
-    const spanDist = Math.max(1, halfSpan * 0.96);
-    if (leftY !== null && rightY !== null) {
+    const spanDist = halfSpan * 0.96 > 1 ? halfSpan * 0.96 : 1;
+    if (leftY >= 0 && rightY >= 0) {
       slopeAngle = Math.atan2(rightY - leftY, spanDist);
-    } else if (leftY !== null && midY !== null) {
+    } else if (leftY >= 0 && midY >= 0) {
       slopeAngle = Math.atan2(midY - leftY, spanDist * 0.5);
-    } else if (midY !== null && rightY !== null) {
+    } else if (midY >= 0 && rightY >= 0) {
       slopeAngle = Math.atan2(rightY - midY, spanDist * 0.5);
     }
-    slopeAngle = Phaser.Math.Clamp(slopeAngle, -0.54, 0.54);
+    if (slopeAngle < -0.54) slopeAngle = -0.54;
+    else if (slopeAngle > 0.54) slopeAngle = 0.54;
 
     return { supported, groundY: supportY, slopeAngle };
   }
@@ -2020,8 +2201,12 @@ export class DestructibleTerrain {
       return { touchedArmored: false, carvedArmored: 0, carvedNormal: 0 };
     }
 
+    const boxSize = boxW * boxH;
+    this.ensureScratch2D(boxSize);
+    this.ensureScratch1D(boxW);
+
     // Snapshot pre-explosion mask inside the crater box
-    const oldMask = new Uint8Array(boxW * boxH);
+    const oldMask = this.scratchOldMask;
     for (let ly = 0; ly < boxH; ly++) {
       const rowOff = (y0 + ly) * WORLD_W + x0;
       oldMask.set(this.mask.subarray(rowOff, rowOff + boxW), ly * boxW);
@@ -2087,13 +2272,13 @@ export class DestructibleTerrain {
 
     // 2. 2D morphological smoothing & crater rim slope relaxation for normal ground (mat === 1)
     if (carvedNormal > 0 && boxW >= 6 && boxH >= 6) {
-      let bufA = new Uint8Array(boxW * boxH);
-      let bufB = new Uint8Array(boxW * boxH);
+      let bufA = this.scratchBufA;
+      let bufB = this.scratchBufB;
       for (let ly = 0; ly < boxH; ly++) {
         const rowOff = (y0 + ly) * WORLD_W + x0;
         bufA.set(this.mask.subarray(rowOff, rowOff + boxW), ly * boxW);
       }
-      bufB.set(bufA);
+      bufB.set(bufA.subarray(0, boxSize));
 
       for (let pass = 0; pass < 3; pass++) {
         for (let ly = 2; ly < boxH - 2; ly++) {
@@ -2113,7 +2298,7 @@ export class DestructibleTerrain {
                 const v = bufA[rOff + ox];
                 if (v !== 0) {
                   solidCount++;
-                  if (v === 1 && Math.abs(ox) <= 1 && Math.abs(oy) <= 1) {
+                  if (v === 1 && ox >= -1 && ox <= 1 && oy >= -1 && oy <= 1) {
                     hasMat1Near = true;
                   }
                 }
@@ -2140,9 +2325,10 @@ export class DestructibleTerrain {
       }
 
       // 3. Crater rim slope relaxation (bevels steep upper lips into smooth ~45 deg ramps)
-      const surfY = new Float32Array(boxW);
-      const origSurfY = new Float32Array(boxW);
-      const locked = new Uint8Array(boxW);
+      const surfY = this.scratchSurfY;
+      const origSurfY = this.scratchOrigSurfY;
+      const locked = this.scratchLocked;
+      locked.fill(0, 0, boxW);
 
       for (let lx = 0; lx < boxW; lx++) {
         const gx = x0 + lx;
@@ -2213,7 +2399,8 @@ export class DestructibleTerrain {
       }
 
       // Gentle 1D shoulder rounding on unlocked rim profile
-      const smoothBuf = new Float32Array(surfY);
+      const smoothBuf = this.scratchSmoothBuf;
+      smoothBuf.set(surfY.subarray(0, boxW));
       for (let pass = 0; pass < 3; pass++) {
         for (let lx = 2; lx < boxW - 2; lx++) {
           if (locked[lx] || locked[lx - 1] || locked[lx + 1]) {
@@ -2227,7 +2414,7 @@ export class DestructibleTerrain {
           const avg = surfY[lx - 1] * 0.2 + surfY[lx] * 0.6 + surfY[lx + 1] * 0.2;
           smoothBuf[lx] = Math.max(origSurfY[lx] - 3, avg);
         }
-        surfY.set(smoothBuf);
+        surfY.set(smoothBuf.subarray(0, boxW));
       }
 
       for (let lx = 2; lx < boxW - 2; lx++) {
@@ -2252,16 +2439,14 @@ export class DestructibleTerrain {
       }
     }
 
-    // 4. Pixel-exact canvas texture sync with smooth dark vector outline & scorch/acid rim
-    const ctx = this.canvasTex.getContext();
-    const img = ctx.getImageData(x0, y0, boxW, boxH);
-    const data = img.data;
+    // 4. Pixel-exact persistent buffer sync with smooth dark vector outline & scorch/acid rim (zero getImageData)
+    const data = this.terrainPixels;
 
     const MAX_CHAMFER = 24; // 12px in half-pixel units
-    const airDist = new Uint8Array(boxW * boxH);
-    const carvedDist = new Uint8Array(boxW * boxH);
-    airDist.fill(MAX_CHAMFER);
-    carvedDist.fill(MAX_CHAMFER);
+    const airDist = this.scratchAirDist;
+    const carvedDist = this.scratchCarvedDist;
+    airDist.fill(MAX_CHAMFER, 0, boxSize);
+    carvedDist.fill(MAX_CHAMFER, 0, boxSize);
 
     let anyNewlyCarved = false;
     for (let ly = 0; ly < boxH; ly++) {
@@ -2304,8 +2489,9 @@ export class DestructibleTerrain {
       const rowLocal = ly * boxW;
       for (let lx = 0; lx < boxW; lx++) {
         const idx = rowLocal + lx;
-        const p = idx * 4;
-        const mat = this.mask[rowMask + lx];
+        const worldIdx = rowMask + lx;
+        const p = worldIdx * 4;
+        const mat = this.mask[worldIdx];
 
         if (mat === 0) {
           data[p + 3] = 0;
@@ -2315,10 +2501,7 @@ export class DestructibleTerrain {
         const gx = x0 + lx;
         // Fill newly added concave smoothing pixels with matched underground texture
         if (data[p + 3] === 0) {
-          const [ur, ug, ub] = this.sampleUndergroundRgb(gx, gy);
-          data[p] = ur;
-          data[p + 1] = ug;
-          data[p + 2] = ub;
+          this.writeUndergroundRgb(data, p, gx, gy);
           data[p + 3] = 255;
         }
 
@@ -2405,8 +2588,8 @@ export class DestructibleTerrain {
       }
     }
 
-    ctx.putImageData(img, x0, y0);
-    this.canvasTex.refresh();
+    this.syncDirtyRectToChunks(x0, y0, x1, y1);
+    this.revision++;
     return { touchedArmored, carvedArmored, carvedNormal };
   }
 
@@ -2435,11 +2618,17 @@ export class DestructibleTerrain {
     const boxH = y1 - y0 + 1;
     if (boxW < 12 || boxH < 10) return false;
 
-    const surfY = new Float32Array(boxW);
-    const origY = new Int32Array(boxW);
-    const hasSurf = new Uint8Array(boxW);
-    const locked = new Uint8Array(boxW);
-    const maxDelta = new Float32Array(boxW);
+    const boxSize = boxW * boxH;
+    this.ensureScratch1D(boxW);
+    this.ensureScratch2D(boxSize);
+
+    const surfY = this.scratchSurfY;
+    const origY = this.scratchOrigYInt;
+    const hasSurf = this.scratchHasSurf;
+    const locked = this.scratchLocked;
+    const maxDelta = this.scratchMaxDelta;
+    hasSurf.fill(0, 0, boxW);
+    locked.fill(0, 0, boxW);
 
     const probeY = Phaser.Math.Clamp(Math.round(footY - 4), 0, BEDROCK_Y - 1);
     const climbMinY = Math.max(0, Math.floor(footY - maxClimbUp));
@@ -2549,7 +2738,8 @@ export class DestructibleTerrain {
 
     // Active leading-edge slope relaxation + smoothing
     const MAX_SLOPE = 0.64; // ~32.6 deg climbable ramp
-    const smoothBuf = new Float32Array(surfY);
+    const smoothBuf = this.scratchSmoothBuf;
+    smoothBuf.set(surfY.subarray(0, boxW));
 
     for (let iter = 0; iter < 28; iter++) {
       for (let lx = 4; lx < boxW - 5; lx++) {
@@ -2586,7 +2776,7 @@ export class DestructibleTerrain {
           const avg = surfY[lx - 1] * 0.25 + surfY[lx] * 0.5 + surfY[lx + 1] * 0.25;
           smoothBuf[lx] = Phaser.Math.Clamp(avg, origY[lx] - maxDelta[lx], origY[lx] + maxDelta[lx]);
         }
-        surfY.set(smoothBuf);
+        surfY.set(smoothBuf.subarray(0, boxW));
       }
     }
 
@@ -2599,14 +2789,15 @@ export class DestructibleTerrain {
         const avg = surfY[lx - 1] * 0.25 + surfY[lx] * 0.5 + surfY[lx + 1] * 0.25;
         smoothBuf[lx] = Phaser.Math.Clamp(avg, origY[lx] - maxDelta[lx], origY[lx] + maxDelta[lx]);
       }
-      surfY.set(smoothBuf);
+      surfY.set(smoothBuf.subarray(0, boxW));
     }
 
-    const colChanged = new Uint8Array(boxW);
-    const colMinY = new Int32Array(boxW);
-    const colMaxY = new Int32Array(boxW);
-    colMinY.fill(y1);
-    colMaxY.fill(y0);
+    const colChanged = this.scratchColChanged;
+    const colMinY = this.scratchColMinY;
+    const colMaxY = this.scratchColMaxY;
+    colChanged.fill(0, 0, boxW);
+    colMinY.fill(y1, 0, boxW);
+    colMaxY.fill(y0, 0, boxW);
     let anyChanged = false;
 
     for (let lx = 4; lx < boxW - 4; lx++) {
@@ -2676,11 +2867,12 @@ export class DestructibleTerrain {
     if (!anyChanged) return false;
 
     // Expand column refresh mask slightly so outlines & top-edge highlights blend cleanly
-    const refreshCol = new Uint8Array(boxW);
-    const refreshMinY = new Int32Array(boxW);
-    const refreshMaxY = new Int32Array(boxW);
-    refreshMinY.fill(y1);
-    refreshMaxY.fill(y0);
+    const refreshCol = this.scratchRefreshCol;
+    const refreshMinY = this.scratchRefreshMinY;
+    const refreshMaxY = this.scratchRefreshMaxY;
+    refreshCol.fill(0, 0, boxW);
+    refreshMinY.fill(y1, 0, boxW);
+    refreshMaxY.fill(y0, 0, boxW);
     for (let lx = 0; lx < boxW; lx++) {
       if (!colChanged[lx]) continue;
       for (let ox = Math.max(0, lx - 4); ox <= Math.min(boxW - 1, lx + 4); ox++) {
@@ -2690,13 +2882,11 @@ export class DestructibleTerrain {
       }
     }
 
-    const ctx = this.canvasTex.getContext();
-    const img = ctx.getImageData(x0, y0, boxW, boxH);
-    const data = img.data;
+    const data = this.terrainPixels;
 
     const MAX_CHAMFER = 24;
-    const airDist = new Uint8Array(boxW * boxH);
-    airDist.fill(MAX_CHAMFER);
+    const airDist = this.scratchAirDist;
+    airDist.fill(MAX_CHAMFER, 0, boxSize);
 
     for (let ly = 0; ly < boxH; ly++) {
       const gy = y0 + ly;
@@ -2716,8 +2906,9 @@ export class DestructibleTerrain {
       const rowLocal = ly * boxW;
       for (let lx = 0; lx < boxW; lx++) {
         const idx = rowLocal + lx;
-        const p = idx * 4;
-        const mat = this.mask[rowMask + lx];
+        const worldIdx = rowMask + lx;
+        const p = worldIdx * 4;
+        const mat = this.mask[worldIdx];
         if (mat === 0) {
           data[p + 3] = 0;
           continue;
@@ -2729,10 +2920,7 @@ export class DestructibleTerrain {
         const inBand = refreshCol[lx] && (ad <= 10 || (gy >= refreshMinY[lx] && gy <= refreshMaxY[lx]));
         if (wasTransparent || inBand) {
           const gx = x0 + lx;
-          const [ur, ug, ub] = this.sampleUndergroundRgb(gx, gy);
-          data[p] = ur;
-          data[p + 1] = ug;
-          data[p + 2] = ub;
+          this.writeUndergroundRgb(data, p, gx, gy);
           data[p + 3] = 255;
 
           if (ad <= 2) {
@@ -2753,15 +2941,18 @@ export class DestructibleTerrain {
       }
     }
 
-    ctx.putImageData(img, x0, y0);
-    this.canvasTex.refresh();
+    this.syncDirtyRectToChunks(x0, y0, x1, y1);
+    this.revision++;
     return true;
   }
 
-  private sampleUndergroundRgb(gx: number, gy: number): [number, number, number] {
+  private writeUndergroundRgb(data: Uint8ClampedArray, p: number, gx: number, gy: number): void {
     if (this.undergroundPixels && gx >= 0 && gx < WORLD_W && gy >= 0 && gy < WORLD_H) {
-      const p = (gy * WORLD_W + gx) * 4;
-      return [this.undergroundPixels[p], this.undergroundPixels[p + 1], this.undergroundPixels[p + 2]];
+      const up = (gy * WORLD_W + gx) * 4;
+      data[p] = this.undergroundPixels[up];
+      data[p + 1] = this.undergroundPixels[up + 1];
+      data[p + 2] = this.undergroundPixels[up + 2];
+      return;
     }
     let r = 58;
     let g = 41;
@@ -2776,7 +2967,9 @@ export class DestructibleTerrain {
     }
     const depthT = Phaser.Math.Clamp((gy - 560) / Math.max(1, BEDROCK_Y - 560), 0, 1);
     const shade = 1 - depthT * 0.58;
-    return [Math.round(r * shade), Math.round(g * shade), Math.round(b * shade)];
+    data[p] = Math.round(r * shade);
+    data[p + 1] = Math.round(g * shade);
+    data[p + 2] = Math.round(b * shade);
   }
 
   private isTopFacingSurface(gx: number, gy: number): boolean {
@@ -2832,23 +3025,28 @@ export class DestructibleTerrain {
     radius: number,
     refreshCanvas = true,
   ): { carvedCount: number; hitBarrier: boolean; hitArmored: boolean } {
-    const minX = Math.max(0, Math.floor(Math.min(x0, x1) - radius - 3));
-    const maxX = Math.min(WORLD_W - 1, Math.ceil(Math.max(x0, x1) + radius + 3));
-    const minY = Math.max(0, Math.floor(Math.min(y0, y1) - radius - 3));
-    const maxY = Math.min(BEDROCK_Y - 1, Math.ceil(Math.max(y0, y1) + radius + 3));
+    const outerR = radius + 7;
+    const minX = Math.max(0, Math.floor(Math.min(x0, x1) - outerR));
+    const maxX = Math.min(WORLD_W - 1, Math.ceil(Math.max(x0, x1) + outerR));
+    const minY = Math.max(0, Math.floor(Math.min(y0, y1) - outerR));
+    const maxY = Math.min(BEDROCK_Y - 1, Math.ceil(Math.max(y0, y1) + outerR));
 
     const segDx = x1 - x0;
     const segDy = y1 - y0;
     const segLenSq = Math.max(0.0001, segDx * segDx + segDy * segDy);
     const rSq = radius * radius;
+    const cyanRSq = (radius + 2.5) * (radius + 2.5);
+    const scorchRSq = (radius + 6) * (radius + 6);
 
     let carvedCount = 0;
     let hitBarrier = false;
     let hitArmored = false;
+    const data = this.terrainPixels;
 
     for (let y = minY; y <= maxY; y++) {
+      const rowOff = y * WORLD_W;
       for (let x = minX; x <= maxX; x++) {
-        const idx = y * WORLD_W + x;
+        const idx = rowOff + x;
         const mat = this.mask[idx];
         if (mat === 0 || mat === 2) continue;
 
@@ -2857,52 +3055,36 @@ export class DestructibleTerrain {
         const cy = y0 + segDy * t;
         const dx = x - cx;
         const dy = y - cy;
-        if (dx * dx + dy * dy <= rSq) {
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= rSq) {
           if (mat === 3) hitBarrier = true;
           if (mat === 4) hitArmored = true;
           this.mask[idx] = 0;
+          data[idx * 4 + 3] = 0;
           carvedCount++;
+        } else if (dSq <= cyanRSq) {
+          const p = idx * 4;
+          if (data[p + 3] > 0) {
+            data[p] = Math.round(data[p] * 0.55 + 72 * 0.45);
+            data[p + 1] = Math.round(data[p + 1] * 0.55 + 196 * 0.45);
+            data[p + 2] = Math.round(data[p + 2] * 0.55 + 240 * 0.45);
+          }
+        } else if (dSq <= scorchRSq) {
+          const p = idx * 4;
+          if (data[p + 3] > 0) {
+            data[p] = Math.round(data[p] * 0.28 + 18 * 0.72);
+            data[p + 1] = Math.round(data[p + 1] * 0.28 + 12 * 0.72);
+            data[p + 2] = Math.round(data[p + 2] * 0.28 + 9 * 0.72);
+          }
         }
       }
     }
 
     if (carvedCount > 0) {
-      const ctx = this.canvasTex.getContext();
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, WORLD_W, BEDROCK_Y);
-      ctx.clip();
-
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      ctx.globalCompositeOperation = 'source-atop';
-      ctx.strokeStyle = 'rgba(18, 12, 9, 0.72)';
-      ctx.lineWidth = (radius + 6) * 2;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(72, 196, 240, 0.45)';
-      ctx.lineWidth = (radius + 2.5) * 2;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
-
-      ctx.globalCompositeOperation = 'destination-out';
-      ctx.strokeStyle = '#000000';
-      ctx.lineWidth = radius * 2;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
-
-      ctx.restore();
       if (refreshCanvas) {
-        this.canvasTex.refresh();
+        this.syncDirtyRectToChunks(minX, minY, maxX, maxY);
       }
+      this.revision++;
     }
 
     return { carvedCount, hitBarrier, hitArmored };
@@ -2917,16 +3099,26 @@ export class DestructibleTerrain {
     footY: number,
     width: number,
   ): { supported: boolean; groundY: number } {
-    const xL = Phaser.Math.Clamp(Math.round(centerX - width * 0.34), 0, WORLD_W - 1);
-    const xM = Phaser.Math.Clamp(Math.round(centerX), 0, WORLD_W - 1);
-    const xR = Phaser.Math.Clamp(Math.round(centerX + width * 0.34), 0, WORLD_W - 1);
+    let xL = Math.round(centerX - width * 0.34);
+    if (xL < 0) xL = 0;
+    else if (xL >= WORLD_W) xL = WORLD_W - 1;
+    let xM = Math.round(centerX);
+    if (xM < 0) xM = 0;
+    else if (xM >= WORLD_W) xM = WORLD_W - 1;
+    let xR = Math.round(centerX + width * 0.34);
+    if (xR < 0) xR = 0;
+    else if (xR >= WORLD_W) xR = WORLD_W - 1;
 
     const yL = this.sampleWalkableColumn(xL, footY, 6) ?? this.findSurfaceBelow(xL, footY);
     const yM = this.sampleWalkableColumn(xM, footY, 6) ?? this.findSurfaceBelow(xM, footY);
     const yR = this.sampleWalkableColumn(xR, footY, 6) ?? this.findSurfaceBelow(xR, footY);
 
-    const sorted = [yL, yM, yR].sort((a, b) => a - b);
-    const groundY = sorted[1]; // median probe
+    let groundY: number;
+    if (yL <= yM) {
+      groundY = yM <= yR ? yM : yL <= yR ? yR : yL;
+    } else {
+      groundY = yL <= yR ? yL : yM <= yR ? yR : yM;
+    }
     return {
       supported: groundY <= footY + 3.5,
       groundY,
@@ -2985,36 +3177,73 @@ export class DestructibleTerrain {
     let bestBarrelsHit = 0;
     let bestImpactDist = 9999;
 
-    for (const deg of candidateAngles) {
+    // Pre-compute minimum obstacle Y once so high-arc substeps skip all 5 obstacle loops
+    let minObsY = Infinity;
+    if (avoidObstacles) {
+      for (let i = 0; i < barrels.length; i++) {
+        const top = barrels[i].y - barrels[i].height;
+        if (top < minObsY) minObsY = top;
+      }
+      for (let i = 0; i < containers.length; i++) {
+        if (containers[i].hp > 0) {
+          const top = containers[i].y - containers[i].height;
+          if (top < minObsY) minObsY = top;
+        }
+      }
+      for (let i = 0; i < supports.length; i++) {
+        if (supports[i].hp > 0) {
+          const top = supports[i].y - supports[i].height;
+          if (top < minObsY) minObsY = top;
+        }
+      }
+      for (let i = 0; i < armoredBlocks.length; i++) {
+        if (armoredBlocks[i].hp > 0) {
+          const top = armoredBlocks[i].y - armoredBlocks[i].height;
+          if (top < minObsY) minObsY = top;
+        }
+      }
+      for (let i = 0; i < barrierSegments.length; i++) {
+        if (barrierSegments[i].hp > 0) {
+          const top = barrierSegments[i].y - barrierSegments[i].height;
+          if (top < minObsY) minObsY = top;
+        }
+      }
+    }
+
+    const targetCenterY = targetY - 20;
+
+    for (let aIdx = 0; aIdx < candidateAngles.length; aIdx++) {
+      const deg = candidateAngles[aIdx];
       const rad = Phaser.Math.DegToRad(deg);
-      const startX = shooterX + dir * Math.cos(rad) * muzzleDist;
-      const startY = shooterY - 26 - Math.sin(rad) * muzzleDist;
+      const cosR = Math.cos(rad);
+      const sinR = Math.sin(rad);
+      const startX = shooterX + dir * cosR * muzzleDist;
+      const startY = shooterY - 26 - sinR * muzzleDist;
 
       const relX = dir * (targetX - startX);
       const relY = targetY - 18 - startY;
       if (relX <= 12) continue;
 
-      const tanT = Math.tan(rad);
+      const tanT = sinR / cosR;
       const wAlong = dir * wEff;
       const denomT = 0.5 * (gEff + wAlong * tanT);
       const numT = relX * tanT + relY;
       if (denomT <= 8 || numT <= 8) continue;
 
       const tEst = Math.sqrt(numT / denomT);
-      const cosT = Math.cos(rad);
-      const v = (relX - 0.5 * wAlong * tEst * tEst) / (cosT * tEst);
+      const v = (relX - 0.5 * wAlong * tEst * tEst) / (cosR * tEst);
 
       if (!Number.isFinite(v) || v < minV || v > maxV) continue;
 
       let sx = startX;
       let sy = startY;
-      let vx = dir * v * Math.cos(rad);
-      let vy = -v * Math.sin(rad);
-      const stepDt = 0.016;
-      const subSteps = 3;
+      let vx = dir * v * cosR;
+      let vy = -v * sinR;
+      const stepDt = 0.03;
+      const subSteps = 2;
       const subDt = stepDt / subSteps;
 
-      let hitDist = 9999;
+      let hitDistSq = 9999 * 9999;
       let impactDist = 9999;
       let blockedEarly = false;
       let piercedBarrier = false;
@@ -3023,20 +3252,19 @@ export class DestructibleTerrain {
       let supportsHit = 0;
       let barrelsHit = 0;
       let penLeft = weapon.penetrationBudget;
-      const piercedC = new Set<number>();
-      const piercedS = new Set<number>();
-      const piercedA = new Set<number>();
-      const piercedB = new Set<number>();
+      const piercedC = shellType === 'ap' ? new Set<number>() : null;
+      const piercedS = shellType === 'ap' ? new Set<number>() : null;
+      const piercedA = shellType === 'ap' ? new Set<number>() : null;
+      const piercedB = shellType === 'ap' ? new Set<number>() : null;
 
       let didSplit = false;
 
       for (let t = 0; t < 6.5; t += stepDt) {
         if (shellType === 'scatter' && !didSplit && ((t >= 0.24 && vy >= 35) || t >= 0.62)) {
           didSplit = true;
-          // Simulate 5 scatter bomblets from split point
           const baseAng = Math.atan2(vy, vx);
           const baseSpd = Math.hypot(vx, vy);
-          let minBombDist = 9999;
+          let minBombDistSq = 9999 * 9999;
           let bombSplashHits = 0;
           const hitContainerIds = new Set<number>();
           const hitSupportIds = new Set<number>();
@@ -3048,52 +3276,60 @@ export class DestructibleTerrain {
             let by = sy;
             let bvx = Math.cos(bAng) * bSpd;
             let bvy = Math.sin(bAng) * bSpd;
-            let bClosest = 9999;
+            let bClosestSq = 9999 * 9999;
 
-            for (let bt = 0; bt < 3.5; bt += 0.025) {
-              bvx += wEff * 0.025;
-              bvy += gEff * 0.025;
-              bx += bvx * 0.025;
-              by += bvy * 0.025;
+            for (let bt = 0; bt < 3.5; bt += 0.035) {
+              bvx += wEff * 0.035;
+              bvy += gEff * 0.035;
+              bx += bvx * 0.035;
+              by += bvy * 0.035;
 
-              const d = Math.hypot(bx - targetX, by - (targetY - 20));
-              if (d < bClosest) bClosest = d;
+              const ddx = bx - targetX;
+              const ddy = by - targetCenterY;
+              const dSq = ddx * ddx + ddy * ddy;
+              if (dSq < bClosestSq) bClosestSq = dSq;
 
               if (bx < 0 || bx > WORLD_W || by > WORLD_H) break;
               let stopped = false;
-              for (const c of containers) {
-                if (c.hp <= 0) continue;
-                if (Math.abs(bx - c.x) <= c.width * 0.5 && by >= c.y - c.height && by <= c.y) {
-                  hitContainerIds.add(c.id);
-                  stopped = true;
-                  break;
-                }
-              }
-              if (!stopped) {
-                for (const sup of supports) {
-                  if (sup.hp <= 0) continue;
-                  if (Math.abs(bx - sup.x) <= sup.width * 0.5 && by >= sup.y - sup.height && by <= sup.y) {
-                    hitSupportIds.add(sup.id);
+              if (by >= minObsY) {
+                for (let i = 0; i < containers.length; i++) {
+                  const c = containers[i];
+                  if (c.hp <= 0) continue;
+                  if (Math.abs(bx - c.x) <= c.width * 0.5 && by >= c.y - c.height && by <= c.y) {
+                    hitContainerIds.add(c.id);
                     stopped = true;
                     break;
                   }
                 }
-              }
-              if (!stopped) {
-                for (const ab of armoredBlocks) {
-                  if (ab.hp <= 0) continue;
-                  if (Math.abs(bx - ab.x) <= ab.width * 0.5 && by >= ab.y - ab.height && by <= ab.y) {
-                    stopped = true;
-                    break;
+                if (!stopped) {
+                  for (let i = 0; i < supports.length; i++) {
+                    const sup = supports[i];
+                    if (sup.hp <= 0) continue;
+                    if (Math.abs(bx - sup.x) <= sup.width * 0.5 && by >= sup.y - sup.height && by <= sup.y) {
+                      hitSupportIds.add(sup.id);
+                      stopped = true;
+                      break;
+                    }
                   }
                 }
-              }
-              if (!stopped) {
-                for (const seg of barrierSegments) {
-                  if (seg.hp <= 0) continue;
-                  if (Math.abs(bx - seg.x) <= seg.width * 0.5 && by >= seg.y - seg.height && by <= seg.y) {
-                    stopped = true;
-                    break;
+                if (!stopped) {
+                  for (let i = 0; i < armoredBlocks.length; i++) {
+                    const ab = armoredBlocks[i];
+                    if (ab.hp <= 0) continue;
+                    if (Math.abs(bx - ab.x) <= ab.width * 0.5 && by >= ab.y - ab.height && by <= ab.y) {
+                      stopped = true;
+                      break;
+                    }
+                  }
+                }
+                if (!stopped) {
+                  for (let i = 0; i < barrierSegments.length; i++) {
+                    const seg = barrierSegments[i];
+                    if (seg.hp <= 0) continue;
+                    if (Math.abs(bx - seg.x) <= seg.width * 0.5 && by >= seg.y - seg.height && by <= seg.y) {
+                      stopped = true;
+                      break;
+                    }
                   }
                 }
               }
@@ -3101,20 +3337,20 @@ export class DestructibleTerrain {
                 stopped = true;
               }
               if (stopped) {
-                if (Math.hypot(bx - targetX, by - (targetY - 20)) <= 48) {
+                if (dSq <= 48 * 48) {
                   bombSplashHits++;
                 }
                 break;
               }
             }
-            if (bClosest < minBombDist) minBombDist = bClosest;
+            if (bClosestSq < minBombDistSq) minBombDistSq = bClosestSq;
           }
 
-          hitDist = minBombDist;
-          impactDist = minBombDist;
+          hitDistSq = minBombDistSq;
+          impactDist = Math.sqrt(minBombDistSq);
           containersHit = hitContainerIds.size;
           supportsHit = hitSupportIds.size;
-          if (bombSplashHits === 0 && minBombDist > 75) {
+          if (bombSplashHits === 0 && impactDist > 75) {
             blockedEarly = true;
           }
           break;
@@ -3129,16 +3365,20 @@ export class DestructibleTerrain {
           sx += vx * subDt;
           sy += vy * subDt;
 
-          const distToTarget = Math.hypot(sx - targetX, sy - (targetY - 20));
-          if (distToTarget < hitDist) hitDist = distToTarget;
+          const ddx = sx - targetX;
+          const ddy = sy - targetCenterY;
+          const distSq = ddx * ddx + ddy * ddy;
+          if (distSq < hitDistSq) hitDistSq = distSq;
 
-          if (avoidObstacles) {
-            for (const b of barrels) {
+          if (avoidObstacles && sy >= minObsY) {
+            for (let i = 0; i < barrels.length; i++) {
+              const b = barrels[i];
               if (
                 Math.abs(sx - b.x) < b.width * 0.52 &&
                 Math.abs(sy - (b.y - b.height * 0.5)) < b.height * 0.52
               ) {
                 barrelsHit++;
+                const distToTarget = Math.sqrt(distSq);
                 impactDist = distToTarget;
                 if (shellType !== 'acid' || distToTarget > weapon.splashMaxRange) {
                   blockedEarly = true;
@@ -3149,14 +3389,15 @@ export class DestructibleTerrain {
             }
             if (terminated) break;
 
-            for (const c of containers) {
+            for (let i = 0; i < containers.length; i++) {
+              const c = containers[i];
               if (c.hp <= 0) continue;
               if (
                 Math.abs(sx - c.x) <= c.width * 0.5 &&
                 sy >= c.y - c.height &&
                 sy <= c.y
               ) {
-                if (shellType === 'ap' && penLeft > 0) {
+                if (shellType === 'ap' && penLeft > 0 && piercedC) {
                   if (!piercedC.has(c.id)) {
                     piercedC.add(c.id);
                     containersHit++;
@@ -3165,13 +3406,14 @@ export class DestructibleTerrain {
                     vy *= 0.88;
                   }
                   if (penLeft <= 0) {
-                    impactDist = distToTarget;
+                    impactDist = Math.sqrt(distSq);
                     blockedEarly = true;
                     terminated = true;
                     break;
                   }
                 } else {
                   containersHit++;
+                  const distToTarget = Math.sqrt(distSq);
                   impactDist = distToTarget;
                   if (shellType !== 'acid' || distToTarget > weapon.splashMaxRange * 0.9) {
                     blockedEarly = true;
@@ -3183,14 +3425,15 @@ export class DestructibleTerrain {
             }
             if (terminated) break;
 
-            for (const sup of supports) {
+            for (let i = 0; i < supports.length; i++) {
+              const sup = supports[i];
               if (sup.hp <= 0) continue;
               if (
                 Math.abs(sx - sup.x) <= sup.width * 0.5 &&
                 sy >= sup.y - sup.height &&
                 sy <= sup.y
               ) {
-                if (shellType === 'ap' && penLeft > 0) {
+                if (shellType === 'ap' && penLeft > 0 && piercedS) {
                   if (!piercedS.has(sup.id)) {
                     piercedS.add(sup.id);
                     supportsHit++;
@@ -3199,13 +3442,14 @@ export class DestructibleTerrain {
                     vy *= 0.92;
                   }
                   if (penLeft <= 0) {
-                    impactDist = distToTarget;
+                    impactDist = Math.sqrt(distSq);
                     blockedEarly = true;
                     terminated = true;
                     break;
                   }
                 } else {
                   supportsHit++;
+                  const distToTarget = Math.sqrt(distSq);
                   impactDist = distToTarget;
                   if (shellType !== 'acid' || distToTarget > weapon.splashMaxRange * 0.9) {
                     blockedEarly = true;
@@ -3217,14 +3461,15 @@ export class DestructibleTerrain {
             }
             if (terminated) break;
 
-            for (const ab of armoredBlocks) {
+            for (let i = 0; i < armoredBlocks.length; i++) {
+              const ab = armoredBlocks[i];
               if (ab.hp <= 0) continue;
               if (
                 Math.abs(sx - ab.x) <= ab.width * 0.5 &&
                 sy >= ab.y - ab.height &&
                 sy <= ab.y
               ) {
-                if (shellType === 'ap' && penLeft > 0) {
+                if (shellType === 'ap' && penLeft > 0 && piercedA) {
                   piercedArmor = true;
                   if (!piercedA.has(ab.id)) {
                     piercedA.add(ab.id);
@@ -3233,12 +3478,14 @@ export class DestructibleTerrain {
                     vy *= 0.9;
                   }
                   if (penLeft <= 0) {
+                    const distToTarget = Math.sqrt(distSq);
                     impactDist = distToTarget;
                     if (distToTarget > 72) blockedEarly = true;
                     terminated = true;
                     break;
                   }
                 } else {
+                  const distToTarget = Math.sqrt(distSq);
                   impactDist = distToTarget;
                   const clearThresh = shellType === 'acid' ? weapon.splashMaxRange * 0.9 : 72;
                   if (distToTarget > clearThresh) blockedEarly = true;
@@ -3249,14 +3496,15 @@ export class DestructibleTerrain {
             }
             if (terminated) break;
 
-            for (const seg of barrierSegments) {
+            for (let i = 0; i < barrierSegments.length; i++) {
+              const seg = barrierSegments[i];
               if (seg.hp <= 0) continue;
               if (
                 Math.abs(sx - seg.x) <= seg.width * 0.5 &&
                 sy >= seg.y - seg.height &&
                 sy <= seg.y
               ) {
-                if (shellType === 'ap' && penLeft > 0) {
+                if (shellType === 'ap' && penLeft > 0 && piercedB) {
                   piercedBarrier = true;
                   if (!piercedB.has(seg.id)) {
                     piercedB.add(seg.id);
@@ -3265,12 +3513,14 @@ export class DestructibleTerrain {
                     vy *= 0.9;
                   }
                   if (penLeft <= 0) {
+                    const distToTarget = Math.sqrt(distSq);
                     impactDist = distToTarget;
                     if (distToTarget > 72) blockedEarly = true;
                     terminated = true;
                     break;
                   }
                 } else {
+                  const distToTarget = Math.sqrt(distSq);
                   impactDist = distToTarget;
                   const clearThresh = shellType === 'acid' ? weapon.splashMaxRange * 0.9 : 72;
                   if (distToTarget > clearThresh) blockedEarly = true;
@@ -3293,12 +3543,14 @@ export class DestructibleTerrain {
                 vx *= 0.992;
                 vy *= 0.992;
                 if (penLeft <= 0) {
+                  const distToTarget = Math.sqrt(distSq);
                   impactDist = distToTarget;
                   if (distToTarget > 72) blockedEarly = true;
                   terminated = true;
                   break;
                 }
               } else {
+                const distToTarget = Math.sqrt(distSq);
                 impactDist = distToTarget;
                 const clearThresh = shellType === 'acid' ? weapon.splashMaxRange * 0.9 : 72;
                 if (distToTarget > clearThresh) {
@@ -3317,6 +3569,7 @@ export class DestructibleTerrain {
         if (terminated) break;
       }
 
+      const hitDist = Math.sqrt(hitDistSq);
       const penalty = blockedEarly ? 360 : 0;
       const preferredAngle = shellType === 'ap' ? 20 : 52;
       const effectiveDist = shellType === 'acid' ? Math.min(hitDist, impactDist) : hitDist;
@@ -3484,12 +3737,12 @@ export class DestructibleTerrain {
     let acidUtility = acidEval.bestScore;
 
     if ((apEval.piercedBarrier || apEval.piercedArmor) && !apEval.blocked) {
-      apUtility -= 28; // AP punching straight through armor/barrier into player is a prime play
+      apUtility -= 28;
     } else if ((barrierIntact && apEval.piercedBarrier) || apEval.piercedArmor) {
-      apUtility -= 16; // Bore a breach through armor or intact barrier
+      apUtility -= 16;
     }
     if (strongWind) {
-      apUtility -= 14; // AP resists crosswinds
+      apUtility -= 14;
     }
 
     if (
@@ -3497,13 +3750,12 @@ export class DestructibleTerrain {
       scatterEval.supportsHit >= 1 ||
       (containers.length >= 4 && !scatterEval.blocked)
     ) {
-      scatterUtility -= 22; // Scatter excels at clearing container stacks / collapsible supports
+      scatterUtility -= 22;
     }
     if (heEval.blocked && !scatterEval.blocked) {
       scatterUtility -= 18;
     }
 
-    // Acid excels at melting blocking metal barrels & hitting tanks behind cover via wide splash
     if (acidEval.barrelsHit > 0 && (heEval.blocked || apEval.blocked)) {
       acidUtility -= 46;
     } else if (acidEval.barrelsHit > 0) {
@@ -3516,7 +3768,7 @@ export class DestructibleTerrain {
     }
 
     // If direct shots are blocked and barrels remain, consider targeting a blocking barrel directly with Acid
-    let acidBarrelTarget: { x: number; y: number } | null = null;
+    let acidBarrelEval: { angleDeg: number; power01: number; blocked: boolean } | null = null;
     if (heEval.blocked && apEval.blocked && barrels.length > 0) {
       const candidateBarrels = barrels
         .filter((b) => b.x < shooterX - 180 && b.x > targetX - 80)
@@ -3541,14 +3793,13 @@ export class DestructibleTerrain {
           const meltScore = 150 + bEval.bestScore * 0.2;
           if (meltScore < acidUtility) {
             acidUtility = meltScore;
-            acidBarrelTarget = { x: brl.x, y: brl.y - brl.height * 0.4 };
+            acidBarrelEval = bEval;
           }
           break;
         }
       }
     }
 
-    // Standard clear shots give HE a slight natural baseline edge for heavy crater/splash
     if (!heEval.blocked) {
       heUtility -= 8;
     }
@@ -3562,30 +3813,41 @@ export class DestructibleTerrain {
     options.sort((a, b) => a.utility - b.utility);
 
     let chosenWeapon = options[0].weapon;
-    // Veteran occasionally mixes in #2 choice for variety; Ace picks #1
     if (difficulty === 'veteran' && Math.random() < 0.24) {
       chosenWeapon = options[1].weapon;
     }
 
-    const aimX = chosenWeapon === 'acid' && acidBarrelTarget ? acidBarrelTarget.x : targetX;
-    const aimY = chosenWeapon === 'acid' && acidBarrelTarget ? acidBarrelTarget.y : targetY;
+    // Reuse already-evaluated ballistic solution directly instead of re-simulating a second time
+    const chosenEval =
+      chosenWeapon === 'ap'
+        ? apEval
+        : chosenWeapon === 'scatter'
+          ? scatterEval
+          : chosenWeapon === 'acid'
+            ? (acidBarrelEval ?? acidEval)
+            : heEval;
 
-    const finalShot = this.computeAiShot(
-      shooterX,
-      shooterY,
-      aimX,
-      aimY,
-      chosenWeapon === 'acid' && acidBarrelTarget ? barrels.filter((b) => Math.abs(b.x - acidBarrelTarget!.x) > 4) : barrels,
-      containers,
-      turnNumber,
-      difficulty,
-      windAccel,
-      chosenWeapon,
-      supports,
-      armoredBlocks,
-      barrierSegments,
-    );
-    return { weapon: chosenWeapon, ...finalShot };
+    let angleSpread: number;
+    let powerSpread: number;
+    if (difficulty === 'veteran') {
+      const tightness = Math.max(0.55, 1.0 - turnNumber * 0.06);
+      angleSpread = 3.1 * tightness;
+      powerSpread = 0.044 * tightness;
+    } else {
+      const tightness = Math.max(0.6, 1.0 - turnNumber * 0.04);
+      angleSpread = 0.85 * tightness;
+      powerSpread = 0.013 * tightness;
+    }
+
+    const angleJitter = (Math.random() * 2 - 1) * angleSpread;
+    const powerJitter = (Math.random() * 2 - 1) * powerSpread;
+
+    return {
+      weapon: chosenWeapon,
+      angleDeg: Phaser.Math.Clamp(Math.round(chosenEval.angleDeg + angleJitter), 4, 82),
+      power01: Phaser.Math.Clamp(chosenEval.power01 + powerJitter, 0.1, 0.99),
+      blocked: chosenEval.blocked,
+    };
   }
 
   /**

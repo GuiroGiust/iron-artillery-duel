@@ -1,4 +1,5 @@
 import Phaser from 'phaser';
+import { ProceduralAmbientBgm } from './bgm';
 import { AcidRainAudioState } from './types';
 
 const BGM_PREVIOUS_FULL_VOLUME = 0.34;
@@ -29,6 +30,7 @@ export class AudioController {
   private sfxVolumeScale = SFX_DEFAULT_VOLUME_SCALE;
   private unlocked = false;
 
+  private proceduralBgm = new ProceduralAmbientBgm();
   private ambience?: ControllableSound;
   private engineSound?: ControllableSound;
   private acidRainLoop?: ControllableSound;
@@ -41,6 +43,13 @@ export class AudioController {
   private sizzleCount = 0;
   private lastSizzleKind: 'none' | 'metal' | 'tank' | 'damage' = 'none';
   private lastClickTime = 0;
+
+  private cannonReverbCtx?: AudioContext;
+  private cannonReverbMasterGain?: GainNode;
+  private cannonReverbWetInput?: GainNode;
+  private cannonReverbConvolver?: ConvolverNode;
+  private cannonReverbLowpass?: BiquadFilterNode;
+  private cannonReverbHighpass?: BiquadFilterNode;
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
@@ -64,6 +73,134 @@ export class AudioController {
     }
   }
 
+  private syncCannonReverbGain(): void {
+    if (!this.cannonReverbMasterGain || !this.cannonReverbCtx) return;
+    const target = this.muted ? 0 : this.sfxVolumeScale;
+    try {
+      this.cannonReverbMasterGain.gain.setTargetAtTime(target, this.cannonReverbCtx.currentTime, 0.015);
+    } catch {
+      this.cannonReverbMasterGain.gain.value = target;
+    }
+  }
+
+  private buildIndustrialImpulseResponse(ctx: AudioContext): AudioBuffer {
+    const sampleRate = ctx.sampleRate;
+    const durationSec = 1.85;
+    const length = Math.max(1, Math.floor(sampleRate * durationSec));
+    const impulse = ctx.createBuffer(2, length, sampleRate);
+
+    // Deterministic PRNG so the reverb character is consistent across sessions
+    let seed = 0x51a7c3d9;
+    const nextRand = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed / 0xffffffff) * 2 - 1;
+    };
+
+    // Early metallic slapback reflections off steel containers & scrap canyon walls
+    const earlyTaps: { timeSec: number; gainL: number; gainR: number }[] = [
+      { timeSec: 0.026, gainL: 0.72, gainR: 0.42 },
+      { timeSec: 0.052, gainL: 0.36, gainR: 0.68 },
+      { timeSec: 0.084, gainL: 0.56, gainR: 0.38 },
+      { timeSec: 0.122, gainL: 0.3, gainR: 0.52 },
+      { timeSec: 0.168, gainL: 0.38, gainR: 0.28 },
+    ];
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      let lpState = 0;
+      const lpAlpha = 0.28; // Warm industrial damping across the tail
+
+      for (let i = 0; i < length; i++) {
+        const t = i / sampleRate;
+        // Brief pre-delay (~18ms) before dense tail blooms
+        const tailEnv = t < 0.018 ? 0 : Math.pow(1 - t / durationSec, 1.35) * Math.exp(-t * 2.45);
+        const white = nextRand();
+        lpState += lpAlpha * (white - lpState);
+        // Blend slightly brighter early tail with warmer late decay
+        const brightness = Math.exp(-t * 3.8) * 0.35;
+        data[i] = (lpState * (1 - brightness) + white * brightness) * tailEnv * 0.62;
+      }
+
+      // Stamp early reflections with short 2ms metallic smear
+      for (const tap of earlyTaps) {
+        const startIdx = Math.floor(tap.timeSec * sampleRate);
+        const tapGain = ch === 0 ? tap.gainL : tap.gainR;
+        const smearSamples = Math.max(1, Math.floor(0.0022 * sampleRate));
+        for (let s = 0; s < smearSamples; s++) {
+          const idx = startIdx + s;
+          if (idx >= length) break;
+          const env = Math.sin((s / smearSamples) * Math.PI);
+          data[idx] += tapGain * env * (0.65 + 0.35 * nextRand());
+        }
+      }
+    }
+
+    return impulse;
+  }
+
+  private ensureCannonReverbBus(ctx: AudioContext, destination: AudioNode): boolean {
+    if (this.cannonReverbCtx === ctx && this.cannonReverbMasterGain && this.cannonReverbWetInput) {
+      return true;
+    }
+
+    this.disposeCannonReverbBus();
+
+    try {
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = this.muted ? 0 : this.sfxVolumeScale;
+      masterGain.connect(destination);
+
+      const wetInput = ctx.createGain();
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 72;
+      highpass.Q.value = 0.7;
+
+      const lowpass = ctx.createBiquadFilter();
+      lowpass.type = 'lowpass';
+      lowpass.frequency.value = 2650;
+      lowpass.Q.value = 0.65;
+
+      const convolver = ctx.createConvolver();
+      convolver.normalize = true;
+      convolver.buffer = this.buildIndustrialImpulseResponse(ctx);
+
+      wetInput.connect(highpass);
+      highpass.connect(lowpass);
+      lowpass.connect(convolver);
+      convolver.connect(masterGain);
+
+      this.cannonReverbCtx = ctx;
+      this.cannonReverbMasterGain = masterGain;
+      this.cannonReverbWetInput = wetInput;
+      this.cannonReverbHighpass = highpass;
+      this.cannonReverbLowpass = lowpass;
+      this.cannonReverbConvolver = convolver;
+      return true;
+    } catch {
+      this.disposeCannonReverbBus();
+      return false;
+    }
+  }
+
+  private disposeCannonReverbBus(): void {
+    try {
+      this.cannonReverbWetInput?.disconnect();
+      this.cannonReverbHighpass?.disconnect();
+      this.cannonReverbLowpass?.disconnect();
+      this.cannonReverbConvolver?.disconnect();
+      this.cannonReverbMasterGain?.disconnect();
+    } catch {
+      // Ignore disconnect errors during teardown
+    }
+    this.cannonReverbCtx = undefined;
+    this.cannonReverbMasterGain = undefined;
+    this.cannonReverbWetInput = undefined;
+    this.cannonReverbHighpass = undefined;
+    this.cannonReverbLowpass = undefined;
+    this.cannonReverbConvolver = undefined;
+  }
+
   public isMuted(): boolean {
     return this.muted;
   }
@@ -71,6 +208,7 @@ export class AudioController {
   public setMuted(muted: boolean): void {
     this.muted = muted;
     this.scene.sound.mute = muted;
+    this.syncCannonReverbGain();
     if (muted) {
       this.stopEngine();
       this.acidRainTargetVolume = 0;
@@ -122,6 +260,7 @@ export class AudioController {
   public setSfxVolume(scale: number): void {
     const clamped = Phaser.Math.Clamp(Number.isFinite(scale) ? scale : SFX_DEFAULT_VOLUME_SCALE, 0, 1);
     this.sfxVolumeScale = Number(clamped.toFixed(4));
+    this.syncCannonReverbGain();
     if (this.engineSound) {
       if (this.sfxVolumeScale <= 0) {
         this.stopEngine();
@@ -144,9 +283,30 @@ export class AudioController {
     return this.bgmMuted;
   }
 
+  private startProceduralBgm(targetVol: number): boolean {
+    try {
+      const mgr = this.scene.sound as Phaser.Sound.WebAudioSoundManager;
+      const ctx = mgr && 'context' in mgr ? mgr.context : undefined;
+      const destination = (mgr && 'destination' in mgr ? mgr.destination : undefined) ?? ctx?.destination;
+      if (
+        ctx &&
+        destination &&
+        typeof ctx.createGain === 'function' &&
+        typeof ctx.createBuffer === 'function' &&
+        typeof ctx.createBufferSource === 'function'
+      ) {
+        return this.proceduralBgm.start(ctx, destination, targetVol);
+      }
+    } catch {
+      // Fall back to preloaded ambience loop if WebAudio procedural BGM fails
+    }
+    return false;
+  }
+
   private syncAmbienceState(): void {
-    if (!this.ambience) return;
     const targetVol = this.getEffectiveBgmVolume();
+    this.proceduralBgm.setVolume(targetVol);
+    if (!this.ambience) return;
     this.applySoundVolume(this.ambience, targetVol);
     this.applySoundMute(this.ambience, this.bgmMuted || this.muted || this.bgmVolumeScale <= 0);
   }
@@ -193,6 +353,7 @@ export class AudioController {
   public update(dt: number): void {
     const clampedDt = Math.max(0, Math.min(dt, 0.1));
     this.acidElapsedMs += clampedDt * 1000;
+    this.proceduralBgm.update(clampedDt);
 
     const wantPlaying = this.acidRainActive && !this.muted && this.unlocked;
     this.acidRainTargetVolume = wantPlaying ? ACID_RAIN_LOOP_TARGET_VOL : 0;
@@ -295,12 +456,15 @@ export class AudioController {
       } catch {
         // Fallback if WebAudio manager unavailable
       }
-      if (this.ambience) {
-        if (!this.ambience.isPlaying && !this.muted) {
-          this.ambience.play({ loop: true, volume: vol });
+      if (!this.proceduralBgm.isRunning()) {
+        const started = this.startProceduralBgm(vol);
+        if (!started && this.ambience) {
+          if (!this.ambience.isPlaying && !this.muted) {
+            this.ambience.play({ loop: true, volume: vol });
+          }
         }
-        this.syncAmbienceState();
       }
+      this.syncAmbienceState();
       if (this.acidRainActive && !this.muted) {
         this.acidRainTargetVolume = ACID_RAIN_LOOP_TARGET_VOL;
         this.ensureAcidRainLoopPlaying();
@@ -318,15 +482,16 @@ export class AudioController {
       // Fallback if WebAudio manager unavailable
     }
 
-    if (this.scene.cache.audio.exists('ambience')) {
+    const proceduralStarted = this.startProceduralBgm(vol);
+    if (!proceduralStarted && this.scene.cache.audio.exists('ambience')) {
       if (!this.ambience) {
         this.ambience = this.scene.sound.add('ambience', { loop: true, volume: vol }) as ControllableSound;
       }
       if (!this.ambience.isPlaying) {
         this.ambience.play({ loop: true, volume: vol });
       }
-      this.syncAmbienceState();
     }
+    this.syncAmbienceState();
 
     if (this.acidRainActive && !this.muted) {
       this.acidRainTargetVolume = ACID_RAIN_LOOP_TARGET_VOL;
@@ -340,6 +505,68 @@ export class AudioController {
     const scaledVol = Phaser.Math.Clamp(volume * this.sfxVolumeScale, 0, 1);
     if (scaledVol <= 0.0005) return;
     this.scene.sound.play(key, { volume: scaledVol, rate });
+  }
+
+  public playCannonFire(volume = 0.78, rate = 1.0): void {
+    if (this.muted || !this.unlocked || this.sfxVolumeScale <= 0) return;
+    if (!this.scene.cache.audio.exists('cannon_fire')) return;
+
+    try {
+      const mgr = this.scene.sound as Phaser.Sound.WebAudioSoundManager;
+      const ctx = mgr && 'context' in mgr ? mgr.context : undefined;
+      const destination = (mgr && 'destination' in mgr ? mgr.destination : undefined) ?? ctx?.destination;
+      const buffer = this.scene.cache.audio.get('cannon_fire') as AudioBuffer | undefined;
+
+      if (
+        ctx &&
+        destination &&
+        buffer &&
+        typeof ctx.createBufferSource === 'function' &&
+        typeof ctx.createConvolver === 'function' &&
+        this.ensureCannonReverbBus(ctx, destination) &&
+        this.cannonReverbMasterGain &&
+        this.cannonReverbWetInput
+      ) {
+        if (ctx.state === 'suspended') {
+          void ctx.resume();
+        }
+        this.syncCannonReverbGain();
+
+        const clampedVol = Phaser.Math.Clamp(volume, 0, 1);
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.playbackRate.value = rate;
+
+        // Dry punchy transient path
+        const dryGain = ctx.createGain();
+        dryGain.gain.value = clampedVol * 0.92;
+        source.connect(dryGain);
+        dryGain.connect(this.cannonReverbMasterGain);
+
+        // Wet industrial scrap-yard reverb send
+        const wetSend = ctx.createGain();
+        wetSend.gain.value = clampedVol * 0.78;
+        source.connect(wetSend);
+        wetSend.connect(this.cannonReverbWetInput);
+
+        source.onended = () => {
+          try {
+            source.disconnect();
+            dryGain.disconnect();
+            wetSend.disconnect();
+          } catch {
+            // Ignore cleanup errors
+          }
+        };
+
+        source.start(0);
+        return;
+      }
+    } catch {
+      // Fall back to standard Phaser SFX playback if Web Audio routing fails
+    }
+
+    this.playSfx('cannon_fire', volume, rate);
   }
 
   public playTurretClick(nowMs: number): void {
@@ -377,6 +604,8 @@ export class AudioController {
   }
 
   public destroy(): void {
+    this.proceduralBgm.destroy();
+    this.disposeCannonReverbBus();
     this.stopEngine();
     if (this.engineSound) {
       this.engineSound.destroy();

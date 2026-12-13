@@ -1,3 +1,6 @@
+import { DEFAULT_CUSTOMIZATION, sanitizeCustomization } from './customization';
+import { TankCustomization } from './types';
+
 const memoryFallback = new Map<string, unknown>();
 
 export interface SavedStats {
@@ -138,4 +141,51 @@ export async function saveAudioSettings(settings: AudioSettings): Promise<void> 
     // Sandboxed iframe without localStorage; memoryFallback already updated
   }
 }
+
+const CUSTOMIZATION_KEY = 'iron_duel_customization';
+
+export async function loadCustomization(): Promise<TankCustomization> {
+  try {
+    if (window.pillowfort?.storage?.get) {
+      const data = await Promise.race([
+        window.pillowfort.storage.get<TankCustomization>(CUSTOMIZATION_KEY, DEFAULT_CUSTOMIZATION),
+        new Promise<TankCustomization>((resolve) => setTimeout(() => resolve({ ...DEFAULT_CUSTOMIZATION }), 400)),
+      ]);
+      return sanitizeCustomization(data);
+    }
+  } catch {
+    // Fall back to local/memory
+  }
+
+  try {
+    const raw = window.localStorage.getItem(CUSTOMIZATION_KEY);
+    if (raw) {
+      return sanitizeCustomization(JSON.parse(raw));
+    }
+  } catch {
+    const mem = memoryFallback.get(CUSTOMIZATION_KEY);
+    if (mem) return sanitizeCustomization(mem);
+  }
+  return { ...DEFAULT_CUSTOMIZATION };
+}
+
+export async function saveCustomization(custom: TankCustomization): Promise<void> {
+  const clean = sanitizeCustomization(custom);
+  memoryFallback.set(CUSTOMIZATION_KEY, clean);
+  try {
+    if (window.pillowfort?.storage?.set) {
+      await window.pillowfort.storage.set(CUSTOMIZATION_KEY, clean);
+      return;
+    }
+  } catch {
+    // Fall back to localStorage
+  }
+
+  try {
+    window.localStorage.setItem(CUSTOMIZATION_KEY, JSON.stringify(clean));
+  } catch {
+    // Sandboxed iframe without localStorage; memoryFallback already updated
+  }
+}
+
 

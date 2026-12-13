@@ -1,8 +1,26 @@
 import Phaser from 'phaser';
 import { AudioController } from '../audio';
+import {
+  applyTurretRimLighting,
+  DEFAULT_CUSTOMIZATION,
+  DEFAULT_P1_CUSTOMIZATION,
+  DEFAULT_P2_CUSTOMIZATION,
+  hexToNumber,
+  renderCustomizedShellCanvas,
+  renderCustomizedTankCanvas,
+  TANK_MODEL_SPECS,
+} from '../customization';
 import { GameHud } from '../hud';
-import { NightLightingSystem } from '../lighting';
-import { loadAudioSettings, loadSavedStats, saveAudioSettings, saveStats, setTouchControls } from '../platform';
+import { ActiveFlareLight, NightLightingSystem } from '../lighting';
+import {
+  loadAudioSettings,
+  loadCustomization,
+  loadSavedStats,
+  saveAudioSettings,
+  saveCustomization,
+  saveStats,
+  setTouchControls,
+} from '../platform';
 import {
   BEDROCK_Y,
   DestructibleTerrain,
@@ -27,6 +45,7 @@ import {
   ScreenState,
   ShellType,
   SupportBlock,
+  TankCustomization,
   TankState,
   TurnPhase,
   WeatherState,
@@ -40,6 +59,8 @@ const BARREL_MUZZLE_LEN = 56;
 const TANK_MOVE_SPEED = 125;
 const BARREL_AIM_SPEED = 48; // deg/s
 const TURN_TIME_LIMIT = 25; // seconds per turn
+const BASE_CHARGE_SPEED = 0.75 * 0.95; // 0.7125/s (5% slower than original 0.75)
+const EASY_CHARGE_SPEED_MULT = 0.9; // Additional 10% slower on EASY (recruit) in 1P
 
 const CONTAINER_SCALE = 0.19;
 const CONTAINER_WIDTH = 94;
@@ -77,6 +98,7 @@ interface AcidRainDrop {
   alpha: number;
   width: number;
   bright: boolean;
+  sprite: Phaser.GameObjects.Image;
 }
 
 interface FinalBlastSequence {
@@ -113,6 +135,14 @@ interface ParticleDot {
   endScaleY: number;
   startAlpha: number;
   gravityFactor: number;
+}
+
+interface BurnFlare extends ActiveFlareLight {
+  vy: number;
+  angleRad: number;
+  sprite: Phaser.GameObjects.Image;
+  smokeTimer: number;
+  sparkTimer: number;
 }
 
 interface TankVisual {
@@ -172,6 +202,8 @@ export class BattleScene extends Phaser.Scene {
   private pendingAcidRainTarget: 'player' | 'enemy' | null = null;
   private acidRainPanTimer = 0;
   private acidRainDrops: AcidRainDrop[] = [];
+  private acidRainDropsVisible = false;
+  private acidRainWasActive = false;
   private acidRainTintAlpha = 0;
   private acidTankSizzleTimer = 0;
   private acidExposurePulseTime = 0;
@@ -194,16 +226,15 @@ export class BattleScene extends Phaser.Scene {
   private finalBlast: FinalBlastSequence | null = null;
   private destroyedTankIds = new Set<'player' | 'enemy'>();
 
-  private bgSkyRect!: Phaser.GameObjects.Rectangle;
   private bgFar!: Phaser.GameObjects.Image[];
   private bgMid!: Phaser.GameObjects.Image[];
   private bgHaze!: Phaser.GameObjects.Image;
   private acidSkyTint!: Phaser.GameObjects.Rectangle;
   private finalFlashOverlay!: Phaser.GameObjects.Rectangle;
-  private acidRainGfx!: Phaser.GameObjects.Graphics;
   private acidExposureBadge!: Phaser.GameObjects.Container;
   private acidExposureBadgeBg!: Phaser.GameObjects.Graphics;
   private acidExposureBadgeText!: Phaser.GameObjects.Text;
+  private lastBadgePointerDx = NaN;
   private trajectoryGfx!: Phaser.GameObjects.Graphics;
   private chargeRing!: Phaser.GameObjects.Image;
 
@@ -211,6 +242,13 @@ export class BattleScene extends Phaser.Scene {
   private enemy!: TankState;
   private playerVis!: TankVisual;
   private enemyVis!: TankVisual;
+  private customization: TankCustomization = {
+    unlocked: DEFAULT_CUSTOMIZATION.unlocked,
+    ...DEFAULT_P1_CUSTOMIZATION,
+    p2: { ...DEFAULT_P2_CUSTOMIZATION },
+  };
+  private customizationTouched = false;
+  private hardClickTimestamps: number[] = [];
 
   private barrels: BarrelObstacle[] = [];
   private supports: SupportBlock[] = [];
@@ -218,9 +256,88 @@ export class BattleScene extends Phaser.Scene {
   private armoredBlocks: ArmoredBlockEntity[] = [];
   private barrierSegments: BarrierSegment[] = [];
   private projectiles: ProjectileState[] = [];
+  private flares: BurnFlare[] = [];
+  private nextFlareId = 1;
   private debris: DebrisPiece[] = [];
   private particles: ParticleDot[] = [];
+  private particlePool: Phaser.GameObjects.Image[] = [];
+  private debrisPool: Phaser.GameObjects.Image[] = [];
   private flashSprites: Phaser.GameObjects.Image[] = [];
+
+  // Performance caches & sleep tracking
+  private worldStructureRevision = 0;
+  private lastBarrierPhysRev = -1;
+  private lastPropsPhysRev = -1;
+  private lastBarrelsPhysRev = -1;
+  private lastFlaresPhysRev = -1;
+  private lastMetalAabbRev = -1;
+  private metalAabbBuf = new Float32Array(256);
+  private metalAabbCount = 0;
+  private metalMinY = Infinity;
+  private metalMaxY = -Infinity;
+  private lastAcidAudioShouldPlay: boolean | null = null;
+  private tankPhysCache: Record<'player' | 'enemy', { x: number; y: number; rev: number; targetSlope: number }> = {
+    player: { x: NaN, y: NaN, rev: -1, targetSlope: 0 },
+    enemy: { x: NaN, y: NaN, rev: -1, targetSlope: 0 },
+  };
+  private exposureCache: Record<
+    'player' | 'enemy',
+    { x: number; y: number; rev: number; wind: number; exposed: boolean }
+  > = {
+    player: { x: NaN, y: NaN, rev: -1, wind: NaN, exposed: false },
+    enemy: { x: NaN, y: NaN, rev: -1, wind: NaN, exposed: false },
+  };
+  private propItemsScratch: Array<
+    | { kind: 'support'; obj: SupportBlock }
+    | { kind: 'container'; obj: ContainerBlock }
+    | { kind: 'armored'; obj: ArmoredBlockEntity }
+  > = [];
+  private lastAimStaticKey = '';
+  private readonly aimPtsX = new Float32Array(64);
+  private readonly aimPtsY = new Float32Array(64);
+  private readonly aimBoreX = new Float32Array(64);
+  private readonly aimBoreY = new Float32Array(64);
+  private readonly windStateScratch: WindState = { accel: 0, speedMph: 0, direction: 'calm' };
+  private readonly weatherStateScratch: WeatherState = {
+    type: 'clear',
+    acidRainActive: false,
+    acidRainRoundsLeft: 0,
+    acidRainMaxRounds: ACID_RAIN_MAX_ROUNDS,
+    playerExposed: false,
+    enemyExposed: false,
+    activeExposureWarning: false,
+    exposureBadgeVisible: false,
+    exposureBadgeTimeLeft: 0,
+    playerHighlightAlpha: 0,
+    enemyHighlightAlpha: 0,
+  };
+  private readonly peekStateScratch: { visible: boolean; side: 'left' | 'right'; active: boolean } = {
+    visible: false,
+    side: 'right',
+    active: false,
+  };
+  private readonly acidVelScratch = { vx: 0, vy: ACID_RAIN_FALL_VY };
+  private readonly nightRenderParamsScratch: {
+    screen: ScreenState;
+    gameMode: GameMode;
+    phase: TurnPhase;
+    activePlayer: 'player' | 'enemy';
+    player: TankState;
+    enemy: TankState;
+    projectiles: ProjectileState[];
+    flares: BurnFlare[];
+    acidRainActive: boolean;
+  } = {
+    screen: 'title',
+    gameMode: '1p',
+    phase: 'title',
+    activePlayer: 'player',
+    player: null as unknown as TankState,
+    enemy: null as unknown as TankState,
+    projectiles: [],
+    flares: [],
+    acidRainActive: false,
+  };
 
   private isCharging = false;
   private chargePower01 = 0;
@@ -320,6 +437,8 @@ export class BattleScene extends Phaser.Scene {
     this.pendingAcidRainTarget = null;
     this.acidRainPanTimer = 0;
     this.acidRainDrops = [];
+    this.acidRainDropsVisible = false;
+    this.acidRainWasActive = false;
     this.acidRainTintAlpha = 0;
     this.acidTankSizzleTimer = 0;
     this.acidExposurePulseTime = 0;
@@ -355,6 +474,8 @@ export class BattleScene extends Phaser.Scene {
     this.peekAutoTimer = 0;
     this.peekSide = 'right';
     this.projectiles = [];
+    this.flares = [];
+    this.nextFlareId = 1;
     this.barrels = [];
     this.supports = [];
     this.containers = [];
@@ -362,7 +483,23 @@ export class BattleScene extends Phaser.Scene {
     this.barrierSegments = [];
     this.debris = [];
     this.particles = [];
+    this.particlePool = [];
+    this.debrisPool = [];
     this.flashSprites = [];
+    this.worldStructureRevision = 0;
+    this.lastBarrierPhysRev = -1;
+    this.lastPropsPhysRev = -1;
+    this.lastBarrelsPhysRev = -1;
+    this.lastFlaresPhysRev = -1;
+    this.lastMetalAabbRev = -1;
+    this.metalAabbCount = 0;
+    this.lastAcidAudioShouldPlay = null;
+    this.lastBadgePointerDx = NaN;
+    this.tankPhysCache.player.rev = -1;
+    this.tankPhysCache.enemy.rev = -1;
+    this.exposureCache.player.rev = -1;
+    this.exposureCache.enemy.rev = -1;
+    this.lastAimStaticKey = '';
     this.enemyLastHp = 100;
     this.aiWasBlockedLastTurn = false;
     this.aiThinkTimer = 0;
@@ -394,6 +531,8 @@ export class BattleScene extends Phaser.Scene {
 
     this.load.image('player-hull', 'assets/sprites/player_tank_hull.png');
     this.load.image('enemy-hull', 'assets/sprites/enemy_tank_hull.png');
+    this.load.image('bastion-hull', 'assets/sprites/bastion_tank_hull.png');
+    this.load.image('viper-hull', 'assets/sprites/viper_tank_hull.png');
     this.load.image('gun-barrel', 'assets/sprites/gun_barrel.png');
     this.load.image('steel-barrel', 'assets/sprites/steel_barrel.png');
     this.load.image('cannon-shell', 'assets/sprites/cannon_shell.png');
@@ -401,6 +540,7 @@ export class BattleScene extends Phaser.Scene {
     this.load.image('shell-scatter', 'assets/sprites/shell_scatter.png');
     this.load.image('shell-ap', 'assets/sprites/shell_ap.png');
     this.load.image('shell-acid', 'assets/sprites/shell_acid.png');
+    this.load.image('shell-flare', 'assets/sprites/shell_flare.png');
     this.load.image('center-barrier', 'assets/sprites/center_barrier.png');
     this.load.image('armored-plate', 'assets/sprites/armored_plate.png');
     this.load.image('collapsible-support', 'assets/sprites/collapsible_support.png');
@@ -449,12 +589,8 @@ export class BattleScene extends Phaser.Scene {
     this.terrain = new DestructibleTerrain(this);
     this.lighting = new NightLightingSystem(this);
 
-    // Background layers
-    this.bgSkyRect = this.add
-      .rectangle(0, 0, 4000, 3000, 0x726c5f)
-      .setOrigin(0.5, 0.5)
-      .setScrollFactor(0)
-      .setDepth(0);
+    // Background layers (camera backgroundColor replaces redundant 4000x3000 sky rectangle)
+    this.cameras.main.setBackgroundColor(this.nightMode ? 0x0a101e : 0x726c5f);
 
     this.bgFar = [
       this.add.image(-1024, 420, 'scrapyard-bg').setOrigin(0, 0.5).setScrollFactor(0.18, 0.25).setDepth(1),
@@ -473,18 +609,19 @@ export class BattleScene extends Phaser.Scene {
     ];
 
     this.acidSkyTint = this.add
-      .rectangle(0, 0, 4000, 3000, 0x3b6e18, 0)
+      .rectangle(0, 0, 1280, 720, 0x3b6e18, 0)
       .setOrigin(0.5, 0.5)
       .setScrollFactor(0)
-      .setDepth(2.5);
+      .setDepth(2.5)
+      .setVisible(false);
 
     this.finalFlashOverlay = this.add
-      .rectangle(0, 0, 4000, 3000, 0xfff4d6, 0)
+      .rectangle(0, 0, 1280, 720, 0xfff4d6, 0)
       .setOrigin(0.5, 0.5)
       .setScrollFactor(0)
-      .setDepth(85);
+      .setDepth(85)
+      .setVisible(false);
 
-    this.acidRainGfx = this.add.graphics().setDepth(this.nightMode ? 53.5 : 42);
     this.acidExposureBadgeBg = this.add.graphics();
     const badgeDpr = Math.min(window.devicePixelRatio || 1, 2) * 1.5;
     this.acidExposureBadgeText = this.add
@@ -502,7 +639,7 @@ export class BattleScene extends Phaser.Scene {
       .setDepth(58)
       .setVisible(false);
     this.trajectoryGfx = this.add.graphics().setDepth(56);
-    this.chargeRing = this.add.image(0, 0, 'spark-dot').setDepth(55).setVisible(false);
+    this.chargeRing = this.add.image(0, 0, 'spark-dot-white').setDepth(55).setVisible(false);
 
     // Setup match battlefield (visible behind Title overlay)
     this.setupBattlefield();
@@ -520,6 +657,17 @@ export class BattleScene extends Phaser.Scene {
           this.stats.difficulty = diff;
           this.audio.unlockAndStartAmbience();
           this.audio.playSfx('turret_click', 0.4, 1.0);
+          if (diff === 'ace') {
+            this.recordHardDifficultySelection();
+          }
+        },
+        onCustomizationChanged: (custom) => {
+          this.customizationTouched = true;
+          this.customization = { ...custom, p2: { ...custom.p2 } };
+          this.audio.unlockAndStartAmbience();
+          this.audio.playSfx('turret_click', 0.38, 1.12);
+          this.rebuildCustomPlayerTextures();
+          void saveCustomization(this.customization);
         },
         onConfirmHandoff: () => this.confirmTurnHandoff(),
         onSelectWeapon: (weapon) => this.selectPlayerWeapon(weapon),
@@ -663,6 +811,17 @@ export class BattleScene extends Phaser.Scene {
       }
     });
 
+    // Build initial P1 & P2 custom textures immediately so 2P Local uses P2's default chassis (Bastion)
+    this.rebuildCustomPlayerTextures();
+
+    // Hydrate persisted tank customization & secret unlock state without blocking boot
+    void loadCustomization().then((saved) => {
+      if (this.customizationTouched || !this.hud) return;
+      this.customization = { ...saved, p2: { ...saved.p2 } };
+      this.rebuildCustomPlayerTextures();
+      this.hud.setCustomization(this.customization, false);
+    });
+
     // Keyboard bindings
     const kb = this.input.keyboard!;
     this.keys = {
@@ -681,6 +840,7 @@ export class BattleScene extends Phaser.Scene {
     this.enterKeyHandler = (ev?: KeyboardEvent) => {
       if (ev?.repeat) return;
       if (this.screen === 'title') {
+        if (this.hud?.isCustomizationOpen()) return;
         this.startGame();
       } else if (this.screen === 'playing' && this.phase === 'turn_handoff' && !this.paused) {
         this.confirmTurnHandoff();
@@ -691,6 +851,13 @@ export class BattleScene extends Phaser.Scene {
     kb.on('keydown-ENTER', this.enterKeyHandler);
 
     this.diffKeyHandler = (ev: KeyboardEvent) => {
+      if (!ev.repeat && this.screen === 'title' && this.hud?.isCustomizationOpen()) {
+        if (ev.key === 'Escape') {
+          this.hud.closeCustomization();
+          this.audio.playSfx('turret_click', 0.35, 0.92);
+        }
+        return;
+      }
       if (!ev.repeat && this.screen === 'playing' && (ev.key === 'Escape' || ev.key === 'p' || ev.key === 'P')) {
         this.togglePause();
         return;
@@ -718,6 +885,7 @@ export class BattleScene extends Phaser.Scene {
         else if (ev.key === '2') this.selectPlayerWeapon('scatter');
         else if (ev.key === '3') this.selectPlayerWeapon('ap');
         else if (ev.key === '4') this.selectPlayerWeapon('acid');
+        else if (ev.key === '5' && this.nightMode) this.selectPlayerWeapon('flare');
       }
     };
     kb.on('keydown', this.diffKeyHandler);
@@ -785,6 +953,7 @@ export class BattleScene extends Phaser.Scene {
 
   private selectPlayerWeapon(weapon: ShellType): void {
     if (this.paused || this.phase !== 'player_aim' || this.isCharging) return;
+    if (weapon === 'flare' && !this.nightMode) return;
     if (this.getActiveHumanWeapon() === weapon) return;
     this.setActiveHumanWeapon(weapon);
     this.hud.setWeapon(weapon, false);
@@ -792,7 +961,7 @@ export class BattleScene extends Phaser.Scene {
     this.audio.playSfx(
       'turret_click',
       0.45,
-      weapon === 'ap' ? 1.2 : weapon === 'acid' ? 1.12 : weapon === 'scatter' ? 1.05 : 0.9,
+      weapon === 'flare' ? 1.28 : weapon === 'ap' ? 1.2 : weapon === 'acid' ? 1.12 : weapon === 'scatter' ? 1.05 : 0.9,
     );
   }
 
@@ -803,6 +972,7 @@ export class BattleScene extends Phaser.Scene {
       this.acidRainRoundsLeft = 0;
       this.pendingAcidRainTarget = null;
     }
+    this.applyRightTankAppearance();
     if (this.hud) {
       this.hud.setMode(mode);
     }
@@ -813,10 +983,21 @@ export class BattleScene extends Phaser.Scene {
   private setNightMode(nightMode: boolean): void {
     this.nightMode = nightMode;
     this.stats.nightMode = nightMode;
+    if (!nightMode) {
+      if (this.p1SelectedWeapon === 'flare') this.p1SelectedWeapon = 'he';
+      if (this.p2SelectedWeapon === 'flare') this.p2SelectedWeapon = 'he';
+      if (this.selectedWeapon === 'flare') {
+        this.selectedWeapon = 'he';
+        this.hud?.setWeapon('he', false);
+      }
+    }
     this.lighting?.setEnabled(nightMode);
     this.applyNightBackdropPalette();
-    if (this.acidRainGfx) {
-      this.acidRainGfx.setDepth(nightMode ? 53.5 : 42);
+    const rainDepth = nightMode ? 53.5 : 42;
+    for (let i = 0; i < this.acidRainDrops.length; i++) {
+      const d = this.acidRainDrops[i];
+      d.sprite.setDepth(rainDepth);
+      d.sprite.setFrame(nightMode ? (d.bright ? 'night-bright' : 'night-dim') : d.bright ? 'day-bright' : 'day-dim');
     }
     if (this.hud) {
       this.hud.setNightMode(nightMode);
@@ -826,14 +1007,14 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private applyNightBackdropPalette(): void {
-    if (!this.bgSkyRect) return;
+    if (!this.cameras?.main) return;
     if (this.nightMode) {
-      this.bgSkyRect.setFillStyle(0x0a101e, 1);
+      this.cameras.main.setBackgroundColor(0x0a101e);
       for (const img of this.bgFar) img.setTint(0x2d3a58);
       for (const img of this.bgMid) img.setTint(0x242e44);
       this.bgHaze?.setAlpha(0.18);
     } else {
-      this.bgSkyRect.setFillStyle(0x726c5f, 1);
+      this.cameras.main.setBackgroundColor(0x726c5f);
       for (const img of this.bgFar) img.clearTint();
       for (const img of this.bgMid) img.clearTint();
       this.bgHaze?.setAlpha(1);
@@ -855,6 +1036,231 @@ export class BattleScene extends Phaser.Scene {
     this.hud.setDifficulty(diff);
     this.audio.unlockAndStartAmbience();
     this.audio.playSfx('turret_click', 0.4, 1.0);
+    if (diff === 'ace' && this.screen === 'title') {
+      this.recordHardDifficultySelection();
+    }
+  }
+
+  private recordHardDifficultySelection(): void {
+    if (this.customization.unlocked) return;
+    const now = Date.now();
+    this.hardClickTimestamps.push(now);
+    this.hardClickTimestamps = this.hardClickTimestamps.filter((ts) => now - ts <= 5000);
+    if (this.hardClickTimestamps.length >= 7) {
+      this.hardClickTimestamps = [];
+      this.customizationTouched = true;
+      this.customization = {
+        ...this.customization,
+        unlocked: true,
+        p2: { ...this.customization.p2 },
+      };
+      void saveCustomization(this.customization);
+      this.hud?.setCustomization(this.customization, true);
+      this.audio?.playSfx('turret_click', 0.65, 1.48);
+      this.time.delayedCall(90, () => {
+        this.audio?.playSfx('turret_click', 0.55, 1.85);
+      });
+    }
+  }
+
+  private getCustomHeShellColor(owner: 'player' | 'enemy'): string | null {
+    if (owner === 'player') {
+      return this.customization.shellColor !== DEFAULT_CUSTOMIZATION.shellColor
+        ? this.customization.shellColor
+        : null;
+    }
+    if (owner === 'enemy' && this.gameMode === '2p') {
+      return this.customization.p2.shellColor !== DEFAULT_CUSTOMIZATION.p2.shellColor
+        ? this.customization.p2.shellColor
+        : null;
+    }
+    return null;
+  }
+
+  private buildAcidTopTextureFromData(srcData: Uint8ClampedArray, outKey: string): void {
+    let acidTex: Phaser.Textures.CanvasTexture | null = null;
+    if (this.textures.exists(outKey)) {
+      acidTex = this.textures.get(outKey) as Phaser.Textures.CanvasTexture;
+    } else {
+      acidTex = this.textures.createCanvas(outKey, 512, 256);
+    }
+    if (!acidTex || typeof acidTex.getContext !== 'function') return;
+
+    const octx = acidTex.getContext();
+    const outImg = octx.createImageData(512, 256);
+    const out = outImg.data;
+    for (let x = 0; x < 512; x++) {
+      let topY = -1;
+      for (let y = 0; y < 256; y++) {
+        if (srcData[(y * 512 + x) * 4 + 3] > 110) {
+          topY = y;
+          break;
+        }
+      }
+      if (topY === -1 || topY > 194) continue;
+      for (let dy = -3; dy <= -1; dy++) {
+        const py = topY + dy;
+        if (py < 0) continue;
+        const p = (py * 512 + x) * 4;
+        const glowAlpha = dy === -1 ? 0.52 : dy === -2 ? 0.3 : 0.14;
+        out[p] = 178;
+        out[p + 1] = 255;
+        out[p + 2] = 92;
+        out[p + 3] = Math.round(glowAlpha * 255);
+      }
+      for (let dy = 0; dy <= 30; dy++) {
+        const py = topY + dy;
+        if (py >= 198) break;
+        const p = (py * 512 + x) * 4;
+        const srcA = srcData[p + 3];
+        if (srcA < 90) continue;
+        const rimAlpha = dy <= 5 ? 0.88 - dy * 0.04 : Math.max(0, 0.58 * (1 - (dy - 5) / 25));
+        const finalA = Math.round(rimAlpha * (srcA / 255) * 255);
+        if (finalA <= 0) continue;
+        out[p] = dy <= 5 ? 190 : 136;
+        out[p + 1] = 255;
+        out[p + 2] = dy <= 5 ? 112 : 76;
+        out[p + 3] = finalA;
+      }
+    }
+    octx.putImageData(outImg, 0, 0);
+    acidTex.refresh();
+  }
+
+  private rebuildCustomHeShellTexture(outKey: string, shellColor: string): void {
+    if (!this.textures.exists('shell-he')) return;
+    const shellImg = this.textures.get('shell-he').getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined;
+    if (!shellImg) return;
+    const sw = shellImg.width || 256;
+    const sh = shellImg.height || 128;
+    let shellTex: Phaser.Textures.CanvasTexture | null = null;
+    if (this.textures.exists(outKey)) {
+      shellTex = this.textures.get(outKey) as Phaser.Textures.CanvasTexture;
+    } else {
+      shellTex = this.textures.createCanvas(outKey, sw, sh);
+    }
+    if (shellTex && typeof shellTex.getContext === 'function') {
+      renderCustomizedShellCanvas(shellTex.getContext(), shellImg, shellColor);
+      shellTex.refresh();
+    }
+  }
+
+  private applyRightTankAppearance(): void {
+    if (!this.enemyVis) return;
+    if (this.gameMode === '2p') {
+      const p2Spec = TANK_MODEL_SPECS[this.customization.p2.tankModel];
+      const hullKey = this.textures.exists('p2-hull-lit') ? 'p2-hull-lit' : 'enemy-hull-lit';
+      const acidKey = this.textures.exists('p2-hull-acid-top') ? 'p2-hull-acid-top' : 'enemy-hull-acid-top';
+      this.enemyVis.hull.setTexture(hullKey).setOrigin(0.5, p2Spec.hullOriginY);
+      this.enemyVis.acidTopHighlight.setTexture(acidKey).setOrigin(0.5, p2Spec.hullOriginY);
+      this.enemyVis.hitFlashHull.setTexture(hullKey).setOrigin(0.5, p2Spec.hullOriginY);
+    } else {
+      // 1P vs AI: AI always uses its untouched default Ironclad hull
+      const aiHullKey = this.textures.exists('enemy-hull-lit') ? 'enemy-hull-lit' : 'enemy-hull';
+      const aiAcidKey = this.textures.exists('enemy-hull-acid-top') ? 'enemy-hull-acid-top' : aiHullKey;
+      this.enemyVis.hull.setTexture(aiHullKey).setOrigin(0.5, 252 / 256);
+      this.enemyVis.acidTopHighlight.setTexture(aiAcidKey).setOrigin(0.5, 252 / 256);
+      this.enemyVis.hitFlashHull.setTexture(aiHullKey).setOrigin(0.5, 252 / 256);
+    }
+    if (this.enemy) {
+      this.syncTankVisuals(this.enemy, this.enemyVis);
+    }
+  }
+
+  private rebuildCustomPlayerTextures(): void {
+    const vanguardImg = this.textures.exists('player-hull')
+      ? (this.textures.get('player-hull').getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined)
+      : undefined;
+    const ironcladImg = this.textures.exists('enemy-hull')
+      ? (this.textures.get('enemy-hull').getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined)
+      : undefined;
+    const bastionImg = this.textures.exists('bastion-hull')
+      ? (this.textures.get('bastion-hull').getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined)
+      : undefined;
+    const viperImg = this.textures.exists('viper-hull')
+      ? (this.textures.get('viper-hull').getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined)
+      : undefined;
+    const sources = {
+      vanguard: vanguardImg ?? null,
+      ironclad: ironcladImg ?? null,
+      bastion: bastionImg ?? null,
+      viper: viperImg ?? null,
+    };
+
+    // 1. Rebuild Player 1 hull (player-hull-lit) & acid top highlight
+    let litTex: Phaser.Textures.CanvasTexture | null = null;
+    if (this.textures.exists('player-hull-lit')) {
+      litTex = this.textures.get('player-hull-lit') as Phaser.Textures.CanvasTexture;
+    } else {
+      litTex = this.textures.createCanvas('player-hull-lit', 512, 256);
+    }
+
+    if (litTex && typeof litTex.getContext === 'function') {
+      const ctx = litTex.getContext();
+      renderCustomizedTankCanvas(ctx, this.customization, sources);
+      const srcData = ctx.getImageData(0, 0, 512, 256).data;
+      this.buildAcidTopTextureFromData(srcData, 'player-hull-acid-top');
+      applyTurretRimLighting(ctx, this.customization.tankModel);
+      litTex.refresh();
+    }
+
+    // 2. Rebuild Player 2 hull (p2-hull-lit, mirrored to face left) & acid top highlight (2P Local only)
+    const p2Scratch = document.createElement('canvas');
+    p2Scratch.width = 512;
+    p2Scratch.height = 256;
+    const p2Sctx = p2Scratch.getContext('2d');
+    if (p2Sctx) {
+      renderCustomizedTankCanvas(p2Sctx, this.customization.p2, sources);
+
+      // Mirror pre-rim silhouette horizontally so p2-hull-acid-top faces left
+      const p2MirrorPre = document.createElement('canvas');
+      p2MirrorPre.width = 512;
+      p2MirrorPre.height = 256;
+      const pmCtx = p2MirrorPre.getContext('2d');
+      if (pmCtx) {
+        pmCtx.translate(512, 0);
+        pmCtx.scale(-1, 1);
+        pmCtx.drawImage(p2Scratch, 0, 0);
+        this.buildAcidTopTextureFromData(pmCtx.getImageData(0, 0, 512, 256).data, 'p2-hull-acid-top');
+      }
+
+      applyTurretRimLighting(p2Sctx, this.customization.p2.tankModel);
+
+      let p2LitTex: Phaser.Textures.CanvasTexture | null = null;
+      if (this.textures.exists('p2-hull-lit')) {
+        p2LitTex = this.textures.get('p2-hull-lit') as Phaser.Textures.CanvasTexture;
+      } else {
+        p2LitTex = this.textures.createCanvas('p2-hull-lit', 512, 256);
+      }
+      if (p2LitTex && typeof p2LitTex.getContext === 'function') {
+        const p2Ctx = p2LitTex.getContext();
+        p2Ctx.save();
+        p2Ctx.clearRect(0, 0, 512, 256);
+        p2Ctx.translate(512, 0);
+        p2Ctx.scale(-1, 1);
+        p2Ctx.drawImage(p2Scratch, 0, 0);
+        p2Ctx.restore();
+        p2LitTex.refresh();
+      }
+    }
+
+    // 3. Rebuild P1 & P2 custom HE shell textures
+    this.rebuildCustomHeShellTexture('shell-he-custom', this.customization.shellColor);
+    this.rebuildCustomHeShellTexture('shell-he-custom-p2', this.customization.p2.shellColor);
+
+    // 4. Update live Player 1 & Player 2 tank visuals + Night Battle shell spotlight tints
+    const spec = TANK_MODEL_SPECS[this.customization.tankModel];
+    if (this.playerVis) {
+      this.playerVis.hull.setTexture('player-hull-lit').setOrigin(0.5, spec.hullOriginY);
+      this.playerVis.acidTopHighlight.setTexture('player-hull-acid-top').setOrigin(0.5, spec.hullOriginY);
+      this.playerVis.hitFlashHull.setTexture('player-hull-lit').setOrigin(0.5, spec.hullOriginY);
+      if (this.player) {
+        this.syncTankVisuals(this.player, this.playerVis);
+      }
+    }
+    this.applyRightTankAppearance();
+    this.lighting?.setPlayerHeShellColor(this.customization.shellColor);
+    this.lighting?.setP2HeShellColor(this.customization.p2.shellColor);
   }
 
   private w<T extends Phaser.GameObjects.GameObject>(obj: T): T {
@@ -881,6 +1287,18 @@ export class BattleScene extends Phaser.Scene {
       g.addColorStop(0, 'rgba(255, 248, 190, 1)');
       g.addColorStop(0.45, 'rgba(255, 160, 48, 0.95)');
       g.addColorStop(1, 'rgba(255, 90, 15, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 16, 16);
+      c.refresh();
+    }
+
+    if (!this.textures.exists('spark-dot-white')) {
+      const c = this.textures.createCanvas('spark-dot-white', 16, 16)!;
+      const ctx = c.getContext();
+      const g = ctx.createRadialGradient(8, 8, 1, 8, 8, 7);
+      g.addColorStop(0, 'rgba(255, 255, 255, 1)');
+      g.addColorStop(0.45, 'rgba(255, 255, 255, 0.95)');
+      g.addColorStop(1, 'rgba(255, 255, 255, 0)');
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, 16, 16);
       c.refresh();
@@ -1018,6 +1436,80 @@ export class BattleScene extends Phaser.Scene {
       c.refresh();
     }
 
+    if (!this.textures.exists('impact-flash-core-white')) {
+      const c = this.textures.createCanvas('impact-flash-core-white', 128, 128)!;
+      const ctx = c.getContext();
+      const cx = 64;
+      const cy = 64;
+
+      const halo = ctx.createRadialGradient(cx, cy, 8, cx, cy, 56);
+      halo.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
+      halo.addColorStop(0.35, 'rgba(255, 255, 255, 0.72)');
+      halo.addColorStop(0.68, 'rgba(255, 255, 255, 0.24)');
+      halo.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 56, 0, Math.PI * 2);
+      ctx.fill();
+
+      const drawSpike = (angle: number, outerR: number, halfWidth: number, color: string) => {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(0, -halfWidth);
+        ctx.lineTo(outerR, 0);
+        ctx.lineTo(0, halfWidth);
+        ctx.lineTo(-halfWidth * 0.4, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      };
+
+      for (let i = 0; i < 4; i++) {
+        const a = (i * Math.PI) / 2;
+        drawSpike(a, 62, 6.5, 'rgba(255, 255, 255, 0.92)');
+        drawSpike(a, 52, 3.6, 'rgba(255, 255, 255, 0.98)');
+      }
+      for (let i = 0; i < 4; i++) {
+        const a = Math.PI / 4 + (i * Math.PI) / 2;
+        drawSpike(a, 44, 4.8, 'rgba(255, 255, 255, 0.88)');
+        drawSpike(a, 34, 2.5, 'rgba(255, 255, 255, 0.96)');
+      }
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 1)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 17, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      c.refresh();
+    }
+
+    if (!this.textures.exists('impact-shock-ring-white')) {
+      const c = this.textures.createCanvas('impact-shock-ring-white', 160, 160)!;
+      const ctx = c.getContext();
+      const cx = 80;
+      const cy = 80;
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 67, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 71, 0, Math.PI * 2);
+      ctx.stroke();
+
+      c.refresh();
+    }
+
     if (!this.textures.exists('atmo-haze')) {
       const c = this.textures.createCanvas('atmo-haze', 16, 512)!;
       const ctx = c.getContext();
@@ -1106,6 +1598,48 @@ export class BattleScene extends Phaser.Scene {
       ctx.beginPath();
       ctx.arc(11.5, 9.5, 3.6, 0, Math.PI * 2);
       ctx.fill();
+      c.refresh();
+    }
+
+    if (!this.textures.exists('acid-rain-atlas')) {
+      const c = this.textures.createCanvas('acid-rain-atlas', 64, 64)!;
+      const ctx = c.getContext();
+      ctx.clearRect(0, 0, 64, 64);
+      ctx.lineCap = 'round';
+
+      const drawStreak = (
+        slotIdx: number,
+        coreW: number,
+        coreStyle: string,
+        glowW?: number,
+        glowStyle?: string,
+      ) => {
+        const cx = slotIdx * 16 + 8;
+        if (glowW && glowStyle) {
+          ctx.strokeStyle = glowStyle;
+          ctx.lineWidth = glowW;
+          ctx.beginPath();
+          ctx.moveTo(cx, 4);
+          ctx.lineTo(cx, 60);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = coreStyle;
+        ctx.lineWidth = coreW;
+        ctx.beginPath();
+        ctx.moveTo(cx, 4);
+        ctx.lineTo(cx, 60);
+        ctx.stroke();
+      };
+
+      drawStreak(0, 1.8, 'rgba(126, 232, 70, 0.54)');
+      drawStreak(1, 2.1, 'rgba(200, 255, 87, 0.70)');
+      drawStreak(2, 1.8, 'rgba(146, 245, 82, 0.60)', 4.2, 'rgba(91, 232, 52, 0.16)');
+      drawStreak(3, 2.1, 'rgba(216, 255, 120, 0.80)', 4.2, 'rgba(91, 232, 52, 0.16)');
+
+      c.add('day-dim', 0, 0, 0, 16, 64);
+      c.add('day-bright', 0, 16, 0, 16, 64);
+      c.add('night-dim', 0, 32, 0, 16, 64);
+      c.add('night-bright', 0, 48, 0, 16, 64);
       c.refresh();
     }
 
@@ -1392,11 +1926,14 @@ export class BattleScene extends Phaser.Scene {
     const wRatio = viewW / 1280;
     const hRatio = viewH / 720;
     this.baseZoom = Phaser.Math.Clamp(Math.min(wRatio * 1.05, hRatio * 1.12), 0.62, 1.18);
-    this.bgSkyRect.setPosition(viewW * 0.5, viewH * 0.5);
-    this.finalFlashOverlay?.setPosition(viewW * 0.5, viewH * 0.5);
+    // Size screen-space overlays to cover the viewport even at minimum zoom (0.62 * 0.62 ~ 0.38x)
+    const overlayW = Math.ceil(viewW / Math.max(0.35, this.baseZoom * 0.58)) + 32;
+    const overlayH = Math.ceil(viewH / Math.max(0.35, this.baseZoom * 0.58)) + 32;
+    this.acidSkyTint?.setPosition(viewW * 0.5, viewH * 0.5).setSize(overlayW, overlayH);
+    this.finalFlashOverlay?.setPosition(viewW * 0.5, viewH * 0.5).setSize(overlayW, overlayH);
     this.bgHaze
       .setPosition(viewW * 0.5, viewH * 0.5)
-      .setDisplaySize(Math.max(4000, viewW * 2.5), Math.max(2000, viewH * 2.5));
+      .setDisplaySize(overlayW, overlayH);
   }
 
   private setupBattlefield(): void {
@@ -1449,7 +1986,9 @@ export class BattleScene extends Phaser.Scene {
     };
 
     this.playerVis = this.createTankVisual(this.player, 'player-hull-lit');
-    this.enemyVis = this.createTankVisual(this.enemy, 'enemy-hull-lit');
+    const rightHullKey =
+      this.gameMode === '2p' && this.textures.exists('p2-hull-lit') ? 'p2-hull-lit' : 'enemy-hull-lit';
+    this.enemyVis = this.createTankVisual(this.enemy, rightHullKey);
 
     // 1. Place central barrier pillar split into collapsible destructible levels (bottom-to-top)
     const bSpec = this.terrain.getBarrierSpec();
@@ -1995,12 +2534,18 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private createTankVisual(tank: TankState, hullKey: string): TankVisual {
+    const isP2 = tank.id === 'enemy' && this.gameMode === '2p';
     const resolvedHullKey = this.textures.exists(hullKey)
       ? hullKey
       : tank.id === 'player'
         ? 'player-hull'
         : 'enemy-hull';
-    const hullOriginY = tank.id === 'player' ? 250 / 256 : 252 / 256;
+    const hullOriginY =
+      tank.id === 'player'
+        ? TANK_MODEL_SPECS[this.customization.tankModel].hullOriginY
+        : isP2
+          ? TANK_MODEL_SPECS[this.customization.p2.tankModel].hullOriginY
+          : 252 / 256;
     const shadow = this.w(
       this.add
         .image(tank.x, tank.y + 1, 'contact-shadow')
@@ -2012,7 +2557,7 @@ export class BattleScene extends Phaser.Scene {
     const hull = this.w(
       this.add.image(tank.x, tank.y, resolvedHullKey).setOrigin(0.5, hullOriginY).setScale(TANK_SCALE).setDepth(26),
     );
-    const acidTopKey = `${tank.id}-hull-acid-top`;
+    const acidTopKey = isP2 ? 'p2-hull-acid-top' : `${tank.id}-hull-acid-top`;
     const acidTopHighlight = this.w(
       this.add
         .image(tank.x, tank.y, this.textures.exists(acidTopKey) ? acidTopKey : resolvedHullKey)
@@ -2085,14 +2630,37 @@ export class BattleScene extends Phaser.Scene {
     };
   }
 
-  private getTankRecoilFactor(vis: TankVisual): number {
+  private getBarrelRetractionFactor(vis: TankVisual): number {
     if (vis.recoilTimer <= 0 || vis.recoilDuration <= 0) return 0;
     const p = Phaser.Math.Clamp(1 - vis.recoilTimer / vis.recoilDuration, 0, 1);
-    if (p <= 0.16) {
-      return Math.sin((p / 0.16) * (Math.PI * 0.5));
+    // Fast hydraulic snap-back into the turret/mantlet, then smooth controlled return to battery
+    if (p <= 0.13) {
+      return Math.sin((p / 0.13) * (Math.PI * 0.5));
     }
-    const u = (p - 0.16) / 0.84;
-    return Math.pow(1 - u, 2) * Math.cos(u * Math.PI * 1.15);
+    if (p >= 0.86) return 0;
+    const u = (p - 0.13) / 0.73;
+    return 0.5 * (1 + Math.cos(u * Math.PI));
+  }
+
+  private getTankBodyRecoilFactor(vis: TankVisual): number {
+    if (vis.recoilTimer <= 0 || vis.recoilDuration <= 0) return 0;
+    const p = Phaser.Math.Clamp(1 - vis.recoilTimer / vis.recoilDuration, 0, 1);
+    // Sharp kick opposite the firing direction, then damped back-and-forth rebound settling to exact 0
+    if (p <= 0.14) {
+      return Math.sin((p / 0.14) * (Math.PI * 0.5));
+    }
+    const u = (p - 0.14) / 0.86;
+    return Math.pow(1 - u, 2.1) * Math.cos(u * Math.PI * 2.5);
+  }
+
+  private getTankSuspensionFactor(vis: TankVisual): number {
+    if (vis.recoilTimer <= 0 || vis.recoilDuration <= 0) return 0;
+    const p = Phaser.Math.Clamp(1 - vis.recoilTimer / vis.recoilDuration, 0, 1);
+    if (p <= 0.14) {
+      return Math.sin((p / 0.14) * (Math.PI * 0.5));
+    }
+    const u = (p - 0.14) / 0.86;
+    return Math.pow(1 - u, 2.2) * Math.cos(u * Math.PI * 1.5);
   }
 
   private syncTankVisuals(tank: TankState, vis: TankVisual): void {
@@ -2131,35 +2699,60 @@ export class BattleScene extends Phaser.Scene {
       vis.barrel.clearTint();
     }
 
-    const recoil = this.getTankRecoilFactor(vis) * vis.recoilIntensity;
-    const stretchX = 1 + 0.055 * recoil;
-    const squashY = 1 - 0.115 * recoil;
-    const tiltOffset = -tank.facing * 0.075 * recoil;
+    const bodyRecoil = this.getTankBodyRecoilFactor(vis) * vis.recoilIntensity;
+    const suspRecoil = this.getTankSuspensionFactor(vis) * vis.recoilIntensity;
+    const barrelRetract = this.getBarrelRetractionFactor(vis) * vis.recoilIntensity;
+
+    // Visual-only back-and-forth chassis recoil along ground slope (tank.x / tank.y never drift)
+    const elevRad = Phaser.Math.DegToRad(tank.barrelAngleDeg);
+    const horizontalKickScale = 0.65 + 0.35 * Math.cos(elevRad);
+    const bodyShift = -tank.facing * bodyRecoil * 12.0 * horizontalKickScale;
+    const hullX = tank.x + Math.cos(tank.slopeAngle) * bodyShift;
+    const hullY = tank.y + Math.sin(tank.slopeAngle) * bodyShift;
+
+    const stretchX = 1 + 0.055 * suspRecoil;
+    const squashY = 1 - 0.115 * suspRecoil;
+    const tiltOffset = -tank.facing * 0.085 * bodyRecoil;
     const hullRot = tank.slopeAngle + tiltOffset;
 
-    vis.hull.setPosition(tank.x, tank.y);
+    vis.hull.setPosition(hullX, hullY);
     vis.hull.setScale(TANK_SCALE * stretchX, TANK_SCALE * squashY);
     vis.hull.setRotation(hullRot);
 
     vis.acidTopHighlight
-      .setPosition(tank.x, tank.y)
+      .setPosition(hullX, hullY)
       .setScale(TANK_SCALE * stretchX, TANK_SCALE * squashY)
       .setRotation(hullRot);
 
-    vis.shadow.setPosition(tank.x, tank.y + 1);
+    vis.shadow.setPosition(hullX, hullY + 1);
     vis.shadow.setRotation(tank.slopeAngle);
-    vis.shadow.setDisplaySize(90 * (1 + 0.04 * Math.max(0, recoil)), 14);
+    vis.shadow.setDisplaySize(90 * (1 + 0.04 * Math.max(0, suspRecoil)), 14);
 
-    // Turret pivot offset in local hull space (tracks suspension squash & tilt cleanly)
-    const localDx = (tank.id === 'player' ? (294 - 256) * TANK_SCALE : (212 - 256) * TANK_SCALE) * stretchX;
-    const localDy = (tank.id === 'player' ? (120 - 250) * TANK_SCALE : (108 - 252) * TANK_SCALE) * squashY;
+    // Turret pivot offset in local hull space (tracks chassis recoil, suspension squash & pitch rock)
+    let localDx: number;
+    let localDy: number;
+    if (tank.id === 'player') {
+      const pSpec = TANK_MODEL_SPECS[this.customization.tankModel];
+      const pOriginPxY = Math.round(pSpec.hullOriginY * 256);
+      localDx = (pSpec.turretPivotX - 256) * TANK_SCALE * stretchX;
+      localDy = (pSpec.turretPivotY - pOriginPxY) * TANK_SCALE * squashY;
+    } else if (this.gameMode === '2p') {
+      const eSpec = TANK_MODEL_SPECS[this.customization.p2.tankModel];
+      const eOriginPxY = Math.round(eSpec.hullOriginY * 256);
+      const mirroredPivotX = 512 - eSpec.turretPivotX;
+      localDx = (mirroredPivotX - 256) * TANK_SCALE * stretchX;
+      localDy = (eSpec.turretPivotY - eOriginPxY) * TANK_SCALE * squashY;
+    } else {
+      localDx = (212 - 256) * TANK_SCALE * stretchX;
+      localDy = (108 - 252) * TANK_SCALE * squashY;
+    }
 
     const cosS = Math.cos(hullRot);
     const sinS = Math.sin(hullRot);
     const barrelRad = this.getBarrelWorldRadians(tank) + tiltOffset * 0.45;
-    const kickBack = Math.max(0, recoil) * 7.5;
-    const pivotX = tank.x + localDx * cosS - localDy * sinS - Math.cos(barrelRad) * kickBack;
-    const pivotY = tank.y + localDx * sinS + localDy * cosS - Math.sin(barrelRad) * kickBack;
+    const retractDist = Math.max(0, barrelRetract) * 18.0;
+    const pivotX = hullX + localDx * cosS - localDy * sinS - Math.cos(barrelRad) * retractDist;
+    const pivotY = hullY + localDx * sinS + localDy * cosS - Math.sin(barrelRad) * retractDist;
 
     vis.barrel.setPosition(pivotX, pivotY);
     vis.barrel.setRotation(barrelRad);
@@ -2170,7 +2763,7 @@ export class BattleScene extends Phaser.Scene {
       const flashAlpha = vis.hitFlashPeakAlpha * Math.pow(flashRatio, 1.35);
       vis.hitFlashHull
         .setVisible(true)
-        .setPosition(tank.x, tank.y)
+        .setPosition(hullX, hullY)
         .setScale(TANK_SCALE * stretchX, TANK_SCALE * squashY)
         .setRotation(hullRot)
         .setTint(vis.hitFlashColor)
@@ -2230,7 +2823,12 @@ export class BattleScene extends Phaser.Scene {
     this.acidRainAppliedThisTurn = false;
     this.pendingAcidRainTarget = null;
     this.acidRainPanTimer = 0;
+    for (let i = 0; i < this.acidRainDrops.length; i++) {
+      this.acidRainDrops[i].sprite.destroy();
+    }
     this.acidRainDrops = [];
+    this.acidRainDropsVisible = false;
+    this.acidRainWasActive = false;
     this.finalBlast = null;
     this.destroyedTankIds.clear();
     this.finalFlashOverlay?.setFillStyle(0xfff4d6, 0);
@@ -2281,6 +2879,10 @@ export class BattleScene extends Phaser.Scene {
       pr.sprite.destroy();
     }
     this.projectiles = [];
+    for (const fl of this.flares) {
+      fl.sprite.destroy();
+    }
+    this.flares = [];
     for (const b of this.barrels) {
       b.sprite.destroy();
       b.shadow?.destroy();
@@ -2316,22 +2918,44 @@ export class BattleScene extends Phaser.Scene {
     this.barrierSegments = [];
     for (const d of this.debris) d.sprite.destroy();
     this.debris = [];
+    for (const s of this.debrisPool) s.destroy();
+    this.debrisPool = [];
     for (const p of this.particles) p.sprite.destroy();
     this.particles = [];
+    for (const s of this.particlePool) s.destroy();
+    this.particlePool = [];
+    this.worldStructureRevision++;
+    this.lastBarrierPhysRev = -1;
+    this.lastPropsPhysRev = -1;
+    this.lastBarrelsPhysRev = -1;
+    this.lastFlaresPhysRev = -1;
+    this.lastMetalAabbRev = -1;
+    this.metalAabbCount = 0;
+    this.lastAcidAudioShouldPlay = null;
+    this.lastBadgePointerDx = NaN;
+    this.tankPhysCache.player.rev = -1;
+    this.tankPhysCache.enemy.rev = -1;
+    this.exposureCache.player.rev = -1;
+    this.exposureCache.enemy.rev = -1;
+    this.lastAimStaticKey = '';
     for (const f of this.flashSprites) {
       if (f.scene) f.destroy();
     }
     this.flashSprites = [];
     this.lighting?.clearDynamicLights();
+    for (let i = 0; i < this.acidRainDrops.length; i++) {
+      this.acidRainDrops[i].sprite.destroy();
+    }
     this.acidRainDrops = [];
-    this.acidRainGfx?.clear();
-    this.acidSkyTint?.setFillStyle(0x3b6e18, 0);
+    this.acidRainDropsVisible = false;
+    this.acidRainWasActive = false;
+    this.acidSkyTint?.setFillStyle(0x3b6e18, 0).setVisible(false);
     this.wasActiveTankExposed = false;
     this.acidExposureBadgeTimer = 0;
     this.acidExposureBadge?.setVisible(false);
     this.finalBlast = null;
     this.destroyedTankIds.clear();
-    this.finalFlashOverlay?.setFillStyle(0xfff4d6, 0);
+    this.finalFlashOverlay?.setFillStyle(0xfff4d6, 0).setVisible(false);
     this.trajectoryGfx?.clear();
     this.chargeRing?.setVisible(false);
     this.playerVis.hull.destroy();
@@ -2389,16 +3013,19 @@ export class BattleScene extends Phaser.Scene {
     this.syncHud();
   }
 
-  private getWindState(): WindState {
+  private getWindState(allocate = false): WindState {
     const absAccel = Math.abs(this.windAccel);
-    if (absAccel < 4) {
-      return { accel: 0, speedMph: 0, direction: 'calm' };
+    const accel = absAccel < 4 ? 0 : this.windAccel;
+    const speedMph = absAccel < 4 ? 0 : Math.max(1, Math.round(absAccel / 4.35));
+    const direction: 'left' | 'right' | 'calm' = absAccel < 4 ? 'calm' : this.windAccel > 0 ? 'right' : 'left';
+    if (allocate) {
+      return { accel, speedMph, direction };
     }
-    return {
-      accel: this.windAccel,
-      speedMph: Math.max(1, Math.round(absAccel / 4.35)),
-      direction: this.windAccel > 0 ? 'right' : 'left',
-    };
+    const w = this.windStateScratch;
+    w.accel = accel;
+    w.speedMph = speedMph;
+    w.direction = direction;
+    return w;
   }
 
   private rollWind(isInitial: boolean): void {
@@ -2421,32 +3048,82 @@ export class BattleScene extends Phaser.Scene {
     return this.gameMode === '2p' || this.difficulty !== 'recruit';
   }
 
+  private getChargePowerSpeed(): number {
+    const isEasyMode = this.gameMode === '1p' && this.difficulty === 'recruit';
+    return isEasyMode ? BASE_CHARGE_SPEED * EASY_CHARGE_SPEED_MULT : BASE_CHARGE_SPEED;
+  }
+
   private getAcidRainVelocity(): { vx: number; vy: number } {
-    return {
-      vx: this.windAccel * ACID_RAIN_WIND_VX_SCALE,
-      vy: ACID_RAIN_FALL_VY,
+    this.acidVelScratch.vx = this.windAccel * ACID_RAIN_WIND_VX_SCALE;
+    this.acidVelScratch.vy = ACID_RAIN_FALL_VY;
+    return this.acidVelScratch;
+  }
+
+  private ensureMetalAabbCache(): void {
+    if (this.lastMetalAabbRev === this.worldStructureRevision) return;
+    this.lastMetalAabbRev = this.worldStructureRevision;
+    const total =
+      this.containers.length +
+      this.supports.length +
+      this.armoredBlocks.length +
+      this.barrierSegments.length +
+      this.barrels.length;
+    if (total * 4 > this.metalAabbBuf.length) {
+      this.metalAabbBuf = new Float32Array(Math.max(total * 4, this.metalAabbBuf.length * 2));
+    }
+    const buf = this.metalAabbBuf;
+    let count = 0;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    const pushRect = (x: number, y: number, w: number, h: number) => {
+      const hw = w * 0.5;
+      const top = y - h;
+      const idx = count * 4;
+      buf[idx] = x - hw;
+      buf[idx + 1] = x + hw;
+      buf[idx + 2] = top;
+      buf[idx + 3] = y;
+      if (top < minY) minY = top;
+      if (y > maxY) maxY = y;
+      count++;
     };
+
+    for (let i = 0; i < this.containers.length; i++) {
+      const c = this.containers[i];
+      if (c.hp > 0) pushRect(c.x, c.y, c.width, c.height);
+    }
+    for (let i = 0; i < this.supports.length; i++) {
+      const s = this.supports[i];
+      if (s.hp > 0) pushRect(s.x, s.y, s.width, s.height);
+    }
+    for (let i = 0; i < this.armoredBlocks.length; i++) {
+      const ab = this.armoredBlocks[i];
+      if (ab.hp > 0) pushRect(ab.x, ab.y, ab.width, ab.height);
+    }
+    for (let i = 0; i < this.barrierSegments.length; i++) {
+      const seg = this.barrierSegments[i];
+      if (seg.hp > 0) pushRect(seg.x, seg.y, seg.width, seg.height);
+    }
+    for (let i = 0; i < this.barrels.length; i++) {
+      const b = this.barrels[i];
+      pushRect(b.x, b.y, b.width, b.height);
+    }
+
+    this.metalAabbCount = count;
+    this.metalMinY = minY;
+    this.metalMaxY = maxY;
   }
 
   private isMetalStructureAt(x: number, y: number): boolean {
-    for (const c of this.containers) {
-      if (c.hp <= 0) continue;
-      if (Math.abs(x - c.x) <= c.width * 0.5 && y >= c.y - c.height && y <= c.y) return true;
-    }
-    for (const s of this.supports) {
-      if (s.hp <= 0) continue;
-      if (Math.abs(x - s.x) <= s.width * 0.5 && y >= s.y - s.height && y <= s.y) return true;
-    }
-    for (const ab of this.armoredBlocks) {
-      if (ab.hp <= 0) continue;
-      if (Math.abs(x - ab.x) <= ab.width * 0.5 && y >= ab.y - ab.height && y <= ab.y) return true;
-    }
-    for (const seg of this.barrierSegments) {
-      if (seg.hp <= 0) continue;
-      if (Math.abs(x - seg.x) <= seg.width * 0.5 && y >= seg.y - seg.height && y <= seg.y) return true;
-    }
-    for (const b of this.barrels) {
-      if (Math.abs(x - b.x) <= b.width * 0.5 && y >= b.y - b.height && y <= b.y) return true;
+    this.ensureMetalAabbCache();
+    if (this.metalAabbCount === 0 || y < this.metalMinY || y > this.metalMaxY) return false;
+    const buf = this.metalAabbBuf;
+    const end = this.metalAabbCount * 4;
+    for (let i = 0; i < end; i += 4) {
+      if (x >= buf[i] && x <= buf[i + 1] && y >= buf[i + 2] && y <= buf[i + 3]) {
+        return true;
+      }
     }
     return false;
   }
@@ -2456,19 +3133,20 @@ export class BattleScene extends Phaser.Scene {
     return this.isMetalStructureAt(x, y);
   }
 
+  private getCombinedWorldRevision(): number {
+    return (this.terrain?.getRevision() ?? 0) * 1000003 + this.worldStructureRevision;
+  }
+
   private classifyAcidDropHit(x: number, y: number): 'none' | 'terrain' | 'metal' | 'tank' {
-    for (const tank of [this.player, this.enemy]) {
-      if (
-        tank &&
-        tank.hp > 0 &&
-        Math.abs(x - tank.x) <= 42 &&
-        y >= tank.y - 44 &&
-        y <= tank.y
-      ) {
-        return 'tank';
-      }
+    const p = this.player;
+    if (p && p.hp > 0 && Math.abs(x - p.x) <= 42 && y >= p.y - 44 && y <= p.y) {
+      return 'tank';
     }
-    if (this.isMetalStructureAt(x, y)) return 'metal';
+    const e = this.enemy;
+    if (e && e.hp > 0 && Math.abs(x - e.x) <= 42 && y >= e.y - 44 && y <= e.y) {
+      return 'tank';
+    }
+    if (y >= 210 && this.isMetalStructureAt(x, y)) return 'metal';
     if (this.terrain.isSolid(x, y)) return 'terrain';
     return 'none';
   }
@@ -2480,6 +3158,8 @@ export class BattleScene extends Phaser.Scene {
       this.screen === 'playing' &&
       this.acidRainRoundsLeft > 0 &&
       this.isAcidRainAllowed();
+    if (this.lastAcidAudioShouldPlay === shouldPlay) return;
+    this.lastAcidAudioShouldPlay = shouldPlay;
     this.audio.setAcidRainActive(shouldPlay);
   }
 
@@ -2489,19 +3169,22 @@ export class BattleScene extends Phaser.Scene {
     // Raycast upward against the incoming wind-angled rain vector
     const ux = -vx / mag;
     const uy = -vy / mag;
-    const samplePoints = [
-      { sx: x - 20, sy: footY - 38 },
-      { sx: x, sy: footY - 42 },
-      { sx: x + 20, sy: footY - 38 },
-    ];
+    const sx0 = x - 20;
+    const sy0 = footY - 38;
+    const sx1 = x;
+    const sy1 = footY - 42;
+    const sx2 = x + 20;
+    const sy2 = footY - 38;
 
     let exposedRays = 0;
     const step = 8;
-    for (const pt of samplePoints) {
+    for (let r = 0; r < 3; r++) {
+      const sx = r === 0 ? sx0 : r === 1 ? sx1 : sx2;
+      const sy = r === 0 ? sy0 : r === 1 ? sy1 : sy2;
       let blocked = false;
       for (let dist = 10; dist <= 1250; dist += step) {
-        const rx = pt.sx + ux * dist;
-        const ry = pt.sy + uy * dist;
+        const rx = sx + ux * dist;
+        const ry = sy + uy * dist;
         if (ry < -220 || rx < -120 || rx > WORLD_W + 120) {
           break;
         }
@@ -2517,7 +3200,21 @@ export class BattleScene extends Phaser.Scene {
 
   private isTankExposedToAcidRain(tank: TankState): boolean {
     if (!tank || tank.hp <= 0) return false;
-    return this.isPositionExposedToAcidRain(tank.x, tank.y);
+    const cache = this.exposureCache[tank.id];
+    const rx = Math.round(tank.x);
+    const ry = Math.round(tank.y);
+    const rev = this.getCombinedWorldRevision();
+    const rw = Math.round(this.windAccel);
+    if (cache.rev === rev && cache.x === rx && cache.y === ry && cache.wind === rw) {
+      return cache.exposed;
+    }
+    const exposed = this.isPositionExposedToAcidRain(tank.x, tank.y);
+    cache.x = rx;
+    cache.y = ry;
+    cache.rev = rev;
+    cache.wind = rw;
+    cache.exposed = exposed;
+    return exposed;
   }
 
   private isActiveTankExposedToAcidRain(): boolean {
@@ -2527,28 +3224,44 @@ export class BattleScene extends Phaser.Scene {
     return this.isTankExposedToAcidRain(activeTank);
   }
 
-  private getWeatherState(): WeatherState {
+  private getWeatherState(allocate = false): WeatherState {
     const active = this.acidRainRoundsLeft > 0 && this.isAcidRainAllowed();
-    const playerExposed = this.player ? this.isTankExposedToAcidRain(this.player) : false;
-    const enemyExposed = this.enemy ? this.isTankExposedToAcidRain(this.enemy) : false;
+    const playerExposed = active && this.player ? this.isTankExposedToAcidRain(this.player) : false;
+    const enemyExposed = active && this.enemy ? this.isTankExposedToAcidRain(this.enemy) : false;
     const activeExposureWarning =
       active &&
       this.screen === 'playing' &&
       this.phase === 'player_aim' &&
       (this.activePlayer === 'player' ? playerExposed : enemyExposed);
-    return {
-      type: active ? 'acid_rain' : 'clear',
-      acidRainActive: active,
-      acidRainRoundsLeft: active ? this.acidRainRoundsLeft : 0,
-      acidRainMaxRounds: ACID_RAIN_MAX_ROUNDS,
-      playerExposed,
-      enemyExposed,
-      activeExposureWarning,
-      exposureBadgeVisible: Boolean(this.acidExposureBadge?.visible),
-      exposureBadgeTimeLeft: Number(this.acidExposureBadgeTimer.toFixed(3)),
-      playerHighlightAlpha: Number((this.playerVis?.acidTopHighlight?.visible ? this.playerVis.acidTopHighlight.alpha : 0).toFixed(3)),
-      enemyHighlightAlpha: Number((this.enemyVis?.acidTopHighlight?.visible ? this.enemyVis.acidTopHighlight.alpha : 0).toFixed(3)),
-    };
+    const pAlpha = this.playerVis?.acidTopHighlight?.visible ? this.playerVis.acidTopHighlight.alpha : 0;
+    const eAlpha = this.enemyVis?.acidTopHighlight?.visible ? this.enemyVis.acidTopHighlight.alpha : 0;
+    if (allocate) {
+      return {
+        type: active ? 'acid_rain' : 'clear',
+        acidRainActive: active,
+        acidRainRoundsLeft: active ? this.acidRainRoundsLeft : 0,
+        acidRainMaxRounds: ACID_RAIN_MAX_ROUNDS,
+        playerExposed,
+        enemyExposed,
+        activeExposureWarning,
+        exposureBadgeVisible: Boolean(this.acidExposureBadge?.visible),
+        exposureBadgeTimeLeft: Math.round(this.acidExposureBadgeTimer * 1000) / 1000,
+        playerHighlightAlpha: Math.round(pAlpha * 1000) / 1000,
+        enemyHighlightAlpha: Math.round(eAlpha * 1000) / 1000,
+      };
+    }
+    const ws = this.weatherStateScratch;
+    ws.type = active ? 'acid_rain' : 'clear';
+    ws.acidRainActive = active;
+    ws.acidRainRoundsLeft = active ? this.acidRainRoundsLeft : 0;
+    ws.playerExposed = playerExposed;
+    ws.enemyExposed = enemyExposed;
+    ws.activeExposureWarning = activeExposureWarning;
+    ws.exposureBadgeVisible = Boolean(this.acidExposureBadge?.visible);
+    ws.exposureBadgeTimeLeft = Math.round(this.acidExposureBadgeTimer * 1000) / 1000;
+    ws.playerHighlightAlpha = Math.round(pAlpha * 1000) / 1000;
+    ws.enemyHighlightAlpha = Math.round(eAlpha * 1000) / 1000;
+    return ws;
   }
 
   private rollAcidRainDuration(): number {
@@ -2631,21 +3344,99 @@ export class BattleScene extends Phaser.Scene {
     drop.alpha = 0.36 + Math.random() * 0.4;
     drop.width = 1.4 + Math.random() * 0.9;
     drop.bright = Math.random() < 0.38;
+    const frameName = this.nightMode
+      ? drop.bright
+        ? 'night-bright'
+        : 'night-dim'
+      : drop.bright
+        ? 'day-bright'
+        : 'day-dim';
+    if (drop.sprite.frame.name !== frameName) {
+      drop.sprite.setFrame(frameName);
+    }
+    drop.sprite.setScale(0.72, drop.len / 56).setAlpha(1);
+  }
+
+  private hideAllAcidRainDrops(): void {
+    for (let i = 0; i < this.acidRainDrops.length; i++) {
+      const spr = this.acidRainDrops[i].sprite;
+      if (spr.visible) spr.setVisible(false);
+      if (spr.alpha !== 1) spr.setAlpha(1);
+    }
+    this.acidRainDropsVisible = false;
   }
 
   private updateAcidRainVfx(dt: number): void {
     const active = this.screen === 'playing' && this.acidRainRoundsLeft > 0 && this.isAcidRainAllowed();
     this.syncAcidRainAudio();
     const targetTint = active ? 0.13 : 0;
-    this.acidRainTintAlpha = Phaser.Math.Linear(this.acidRainTintAlpha, targetTint, Math.min(1, dt * 3.5));
-    if (this.acidSkyTint) {
-      this.acidSkyTint.setFillStyle(0x3b6e18, this.acidRainTintAlpha);
+    if (Math.abs(this.acidRainTintAlpha - targetTint) > 0.0005) {
+      this.acidRainTintAlpha = Phaser.Math.Linear(this.acidRainTintAlpha, targetTint, Math.min(1, dt * 3.5));
+      if (this.acidSkyTint) {
+        if (this.acidRainTintAlpha <= 0.001) {
+          this.acidRainTintAlpha = 0;
+          this.acidSkyTint.setVisible(false);
+        } else {
+          this.acidSkyTint.setVisible(true).setFillStyle(0x3b6e18, this.acidRainTintAlpha);
+        }
+      }
     }
 
-    if (!this.acidRainGfx) return;
-    this.acidRainGfx.clear();
     if (!active) {
-      this.acidRainDrops = [];
+      this.acidRainWasActive = false;
+      if (!this.acidRainDropsVisible || this.acidRainDrops.length === 0) {
+        this.acidRainDropsVisible = false;
+        return;
+      }
+      if (this.screen !== 'playing' || !this.isAcidRainAllowed()) {
+        this.hideAllAcidRainDrops();
+        return;
+      }
+      const cam = this.cameras.main;
+      const viewLeft = cam.worldView.x;
+      const viewTop = cam.worldView.y;
+      const viewW = cam.worldView.width || 1280;
+      const viewH = cam.worldView.height || 720;
+      const viewRight = viewLeft + viewW;
+      const viewBottom = viewTop + viewH;
+      const { vx, vy } = this.getAcidRainVelocity();
+      const dropRot = Math.atan2(vy, vx) - Math.PI * 0.5;
+      const drops = this.acidRainDrops;
+      let anyVisible = false;
+
+      for (let i = 0; i < drops.length; i++) {
+        const drop = drops[i];
+        const spr = drop.sprite;
+        if (!spr.visible) continue;
+
+        drop.x += vx * drop.speedScale * dt;
+        drop.y += vy * drop.speedScale * dt;
+        const nextAlpha = spr.alpha - dt * 1.6;
+
+        let hit = false;
+        if (drop.y > 40 && drop.x >= 0 && drop.x <= WORLD_W) {
+          hit = this.classifyAcidDropHit(drop.x, drop.y) !== 'none';
+        }
+        const onScreen =
+          drop.x >= viewLeft - 48 &&
+          drop.x <= viewRight + 48 &&
+          drop.y >= viewTop - 48 &&
+          drop.y <= viewBottom + 48;
+
+        if (hit || !onScreen || nextAlpha <= 0.02) {
+          spr.setVisible(false).setAlpha(1);
+        } else {
+          spr.x = drop.x;
+          spr.y = drop.y;
+          spr.rotation = dropRot;
+          spr.setAlpha(nextAlpha);
+          anyVisible = true;
+        }
+      }
+
+      if (!anyVisible) {
+        this.acidRainDropsVisible = false;
+      }
       return;
     }
 
@@ -2656,12 +3447,15 @@ export class BattleScene extends Phaser.Scene {
     const viewH = cam.worldView.height || 720;
     const camCx = viewLeft + viewW * 0.5;
     const { vx, vy } = this.getAcidRainVelocity();
-    const speedMag = Math.hypot(vx, vy) || 1;
-    const dirX = vx / speedMag;
-    const dirY = vy / speedMag;
+    const dropRot = Math.atan2(vy, vx) - Math.PI * 0.5;
+    const rainDepth = this.nightMode ? 53.5 : 42;
 
     if (this.acidRainDrops.length === 0) {
       for (let i = 0; i < ACID_RAIN_DROP_COUNT; i++) {
+        const sprite = this.add
+          .image(0, 0, 'acid-rain-atlas', this.nightMode ? 'night-dim' : 'day-dim')
+          .setOrigin(0.5, 1)
+          .setDepth(rainDepth);
         const drop: AcidRainDrop = {
           x: 0,
           y: 0,
@@ -2670,16 +3464,27 @@ export class BattleScene extends Phaser.Scene {
           alpha: 0.55,
           width: 1.8,
           bright: false,
+          sprite,
         };
         this.respawnAcidRainDrop(drop, viewLeft, viewTop, viewW, viewH, vx, vy, true);
         this.acidRainDrops.push(drop);
       }
+    } else if (!this.acidRainWasActive) {
+      for (let i = 0; i < this.acidRainDrops.length; i++) {
+        this.respawnAcidRainDrop(this.acidRainDrops[i], viewLeft, viewTop, viewW, viewH, vx, vy, true);
+      }
     }
+    this.acidRainWasActive = true;
+    this.acidRainDropsVisible = true;
 
     const padX = Math.abs(vx / Math.max(1, vy)) * (viewH + 160) + 180;
     const bottomLimit = viewTop + viewH + 70;
+    const drops = this.acidRainDrops;
+    const viewRight = viewLeft + viewW;
+    const viewBottom = viewTop + viewH;
 
-    for (const drop of this.acidRainDrops) {
+    for (let i = 0; i < drops.length; i++) {
+      const drop = drops[i];
       drop.x += vx * drop.speedScale * dt;
       drop.y += vy * drop.speedScale * dt;
 
@@ -2691,9 +3496,9 @@ export class BattleScene extends Phaser.Scene {
       if (hitKind !== 'none') {
         const inView =
           drop.x >= viewLeft - 40 &&
-          drop.x <= viewLeft + viewW + 40 &&
+          drop.x <= viewRight + 40 &&
           drop.y >= viewTop - 20 &&
-          drop.y <= viewTop + viewH + 20;
+          drop.y <= viewBottom + 20;
 
         if (inView) {
           const distFrac = Math.min(1, Math.abs(drop.x - camCx) / Math.max(240, viewW * 0.65));
@@ -2724,32 +3529,28 @@ export class BattleScene extends Phaser.Scene {
           }
         }
         this.respawnAcidRainDrop(drop, viewLeft, viewTop, viewW, viewH, vx, vy, false);
-        continue;
-      }
-
-      if (
+      } else if (
         drop.y > bottomLimit ||
         drop.x < viewLeft - padX - 80 ||
-        drop.x > viewLeft + viewW + padX + 80
+        drop.x > viewRight + padX + 80
       ) {
         this.respawnAcidRainDrop(drop, viewLeft, viewTop, viewW, viewH, vx, vy, false);
-        continue;
       }
 
-      const x0 = drop.x - dirX * drop.len;
-      const y0 = drop.y - dirY * drop.len;
-      if (this.nightMode) {
-        this.acidRainGfx.lineStyle(drop.width + 2.2, 0x5be834, drop.alpha * 0.22);
-        this.acidRainGfx.lineBetween(x0, y0, drop.x, drop.y);
-        this.acidRainGfx.lineStyle(
-          drop.width,
-          drop.bright ? 0xd8ff78 : 0x92f552,
-          Math.min(0.92, drop.alpha * 0.96),
-        );
-        this.acidRainGfx.lineBetween(x0, y0, drop.x, drop.y);
-      } else {
-        this.acidRainGfx.lineStyle(drop.width, drop.bright ? 0xc8ff57 : 0x7ee846, drop.alpha);
-        this.acidRainGfx.lineBetween(x0, y0, drop.x, drop.y);
+      const spr = drop.sprite;
+      const onScreen =
+        drop.x >= viewLeft - 48 &&
+        drop.x <= viewRight + 48 &&
+        drop.y >= viewTop - 48 &&
+        drop.y <= viewBottom + 48;
+      if (onScreen) {
+        if (!spr.visible) spr.setVisible(true);
+        if (spr.alpha !== 1) spr.setAlpha(1);
+        spr.x = drop.x;
+        spr.y = drop.y;
+        spr.rotation = dropRot;
+      } else if (spr.visible) {
+        spr.setVisible(false);
       }
     }
 
@@ -2757,10 +3558,11 @@ export class BattleScene extends Phaser.Scene {
     this.acidTankSizzleTimer += dt;
     if (this.acidTankSizzleTimer >= 0.24) {
       this.acidTankSizzleTimer = 0;
-      for (const tank of [this.player, this.enemy]) {
+      for (let tIdx = 0; tIdx < 2; tIdx++) {
+        const tank = tIdx === 0 ? this.player : this.enemy;
         if (!tank || tank.hp <= 0) continue;
         if (this.isTankExposedToAcidRain(tank)) {
-          if (tank.x >= viewLeft - 80 && tank.x <= viewLeft + viewW + 80) {
+          if (tank.x >= viewLeft - 80 && tank.x <= viewRight + 80) {
             const distFrac = Math.min(1, Math.abs(tank.x - camCx) / Math.max(240, viewW * 0.65));
             const proximity = 1.0 - distFrac * 0.5;
             this.audio.playAcidTankSizzle(proximity * 0.92);
@@ -2801,11 +3603,9 @@ export class BattleScene extends Phaser.Scene {
 
     // Smoothly fade the crisp top-of-tank acid exposure highlight in and out (~0.28s)
     const fadeStep = dt > 0 ? dt / ACID_HIGHLIGHT_FADE_SEC : 0;
-    const tankPairs: [TankState | undefined, TankVisual | undefined][] = [
-      [this.player, this.playerVis],
-      [this.enemy, this.enemyVis],
-    ];
-    for (const [t, vis] of tankPairs) {
+    for (let idx = 0; idx < 2; idx++) {
+      const t = idx === 0 ? this.player : this.enemy;
+      const vis = idx === 0 ? this.playerVis : this.enemyVis;
       if (!t || !vis?.acidTopHighlight) continue;
       if (t.hp <= 0) {
         vis.acidHighlightAlpha = 0;
@@ -2826,14 +3626,18 @@ export class BattleScene extends Phaser.Scene {
         vis.acidTopHighlight.setVisible(true).setAlpha(eased * (0.82 + 0.18 * pulse));
       } else {
         vis.acidHighlightAlpha = 0;
-        vis.acidTopHighlight.setVisible(false).setAlpha(0);
+        if (vis.acidTopHighlight.visible) {
+          vis.acidTopHighlight.setVisible(false).setAlpha(0);
+        }
       }
     }
 
     if (!exposed) {
       this.wasActiveTankExposed = false;
       this.acidExposureBadgeTimer = 0;
-      this.acidExposureBadge.setVisible(false);
+      if (this.acidExposureBadge.visible) {
+        this.acidExposureBadge.setVisible(false);
+      }
       return;
     }
 
@@ -2849,7 +3653,9 @@ export class BattleScene extends Phaser.Scene {
 
     // "EXPOSED TO ACID" badge only appears for 3s when the player starts exposing themselves
     if (this.acidExposureBadgeTimer <= 0) {
-      this.acidExposureBadge.setVisible(false);
+      if (this.acidExposureBadge.visible) {
+        this.acidExposureBadge.setVisible(false);
+      }
       return;
     }
 
@@ -2869,48 +3675,46 @@ export class BattleScene extends Phaser.Scene {
     const marginX = halfW * badgeScale + 10;
     const badgeX = Phaser.Math.Clamp(tank.x, marginX, WORLD_W - marginX);
     const badgeY = tank.y - 96 - (badgeScale - 1) * 14 + bobY;
-    const pointerDx = Phaser.Math.Clamp((tank.x - badgeX) / badgeScale, -halfW + 14, halfW - 14);
+    const pointerDx = Math.round(Phaser.Math.Clamp((tank.x - badgeX) / badgeScale, -halfW + 14, halfW - 14));
 
     this.acidExposureBadge
       .setVisible(true)
-      .setAlpha(badgeAlpha)
+      .setAlpha(badgeAlpha * (0.9 + 0.1 * pulse))
       .setPosition(badgeX, badgeY)
       .setScale(badgeScale);
 
-    const g = this.acidExposureBadgeBg;
-    g.clear();
+    // Only rebuild badge Graphics geometry when pointer offset changes instead of every frame
+    if (this.lastBadgePointerDx !== pointerDx) {
+      this.lastBadgePointerDx = pointerDx;
+      const g = this.acidExposureBadgeBg;
+      g.clear();
 
-    // Outer pulsing glow
-    g.lineStyle(4, 0x7ee846, 0.14 + 0.18 * pulse);
-    g.strokeRoundedRect(-halfW - 1, -halfH - 1, badgeW + 2, badgeH + 2, 7);
+      g.lineStyle(4, 0x7ee846, 0.24);
+      g.strokeRoundedRect(-halfW - 1, -halfH - 1, badgeW + 2, badgeH + 2, 7);
 
-    // Dark olive-charcoal plate matching the game's acid weather badge
-    g.fillStyle(0x141f0f, 0.94);
-    g.fillRoundedRect(-halfW, -halfH, badgeW, badgeH, 6);
+      g.fillStyle(0x141f0f, 0.94);
+      g.fillRoundedRect(-halfW, -halfH, badgeW, badgeH, 6);
 
-    // Crisp pulsing acid-green border
-    g.lineStyle(1.8, 0x8ef24c, 0.8 + 0.2 * pulse);
-    g.strokeRoundedRect(-halfW, -halfH, badgeW, badgeH, 6);
+      g.lineStyle(1.8, 0x8ef24c, 0.92);
+      g.strokeRoundedRect(-halfW, -halfH, badgeW, badgeH, 6);
 
-    // Downward pointer triangle anchoring the badge to the exposed tank
-    g.fillStyle(0x141f0f, 0.94);
-    g.fillTriangle(pointerDx - 5, halfH - 0.5, pointerDx + 5, halfH - 0.5, pointerDx, halfH + 5.5);
-    g.lineStyle(1.8, 0x8ef24c, 0.8 + 0.2 * pulse);
-    g.beginPath();
-    g.moveTo(pointerDx - 5, halfH);
-    g.lineTo(pointerDx, halfH + 5.5);
-    g.lineTo(pointerDx + 5, halfH);
-    g.strokePath();
+      g.fillStyle(0x141f0f, 0.94);
+      g.fillTriangle(pointerDx - 5, halfH - 0.5, pointerDx + 5, halfH - 0.5, pointerDx, halfH + 5.5);
+      g.lineStyle(1.8, 0x8ef24c, 0.92);
+      g.beginPath();
+      g.moveTo(pointerDx - 5, halfH);
+      g.lineTo(pointerDx, halfH + 5.5);
+      g.lineTo(pointerDx + 5, halfH);
+      g.strokePath();
 
-    // Acid droplet icon on the left side of the badge
-    const iconX = -halfW + 17;
-    const iconY = 0;
-    g.fillStyle(0x9aff54, 0.92 + 0.08 * pulse);
-    g.fillTriangle(iconX, iconY - 7.5, iconX - 4.8, iconY + 1, iconX + 4.8, iconY + 1);
-    g.fillCircle(iconX, iconY + 2, 4.8);
-    // Crisp inner droplet highlight
-    g.fillStyle(0xe8ffbf, 0.95);
-    g.fillCircle(iconX - 1.4, iconY + 1.4, 1.4);
+      const iconX = -halfW + 17;
+      const iconY = 0;
+      g.fillStyle(0x9aff54, 0.96);
+      g.fillTriangle(iconX, iconY - 7.5, iconX - 4.8, iconY + 1, iconX + 4.8, iconY + 1);
+      g.fillCircle(iconX, iconY + 2, 4.8);
+      g.fillStyle(0xe8ffbf, 0.95);
+      g.fillCircle(iconX - 1.4, iconY + 1.4, 1.4);
+    }
   }
 
   public update(time: number, delta: number): void {
@@ -2925,16 +3729,17 @@ export class BattleScene extends Phaser.Scene {
     this.syncTankVisuals(this.player, this.playerVis);
     this.syncTankVisuals(this.enemy, this.enemyVis);
     this.updateAcidExposureIndicator(dt);
-    const acidRainActive = this.screen === 'playing' && this.acidRainRoundsLeft > 0 && this.isAcidRainAllowed();
-    this.lighting?.updateAndRender(dt, this.cameras.main, {
-      screen: this.screen,
-      phase: this.phase,
-      activePlayer: this.activePlayer,
-      player: this.player,
-      enemy: this.enemy,
-      projectiles: this.projectiles,
-      acidRainActive,
-    });
+    const nrp = this.nightRenderParamsScratch;
+    nrp.screen = this.screen;
+    nrp.gameMode = this.gameMode;
+    nrp.phase = this.phase;
+    nrp.activePlayer = this.activePlayer;
+    nrp.player = this.player;
+    nrp.enemy = this.enemy;
+    nrp.projectiles = this.projectiles;
+    nrp.flares = this.flares;
+    nrp.acidRainActive = this.screen === 'playing' && this.acidRainRoundsLeft > 0 && this.isAcidRainAllowed();
+    this.lighting?.updateAndRender(dt, this.cameras.main, nrp);
     this.syncHud();
   }
 
@@ -2981,6 +3786,7 @@ export class BattleScene extends Phaser.Scene {
     this.updateTankPhysics(this.player, dt);
     this.updateTankPhysics(this.enemy, dt);
     this.updateBarrelPhysics(dt);
+    this.updateFlares(dt);
 
     // 2. Damaged tank & container smoke/spark vents + ambient wind dust + acid rain
     this.updateTankDamageVfx(this.player, dt);
@@ -3148,8 +3954,8 @@ export class BattleScene extends Phaser.Scene {
 
     if (this.isCharging) {
       if (fireDown) {
-        // Climb power smoothly 0.08 -> 1.0 over ~1.25s, oscillating near top if held long
-        this.chargePower01 += this.chargeDir * dt * 0.75;
+        // Climb power smoothly 0.08 -> 1.0, oscillating near top if held long
+        this.chargePower01 += this.chargeDir * dt * this.getChargePowerSpeed();
         if (this.chargePower01 >= 1.0) {
           this.chargePower01 = 1.0;
           this.chargeDir = -1;
@@ -3289,9 +4095,6 @@ export class BattleScene extends Phaser.Scene {
     }
 
     if (movedTotal > 0.05) {
-      if (subSteps > 1) {
-        smoothAtTank();
-      }
       // Kick up stylized dust puffs from tank treads while driving
       const vis = tank.id === 'player' ? this.playerVis : this.enemyVis;
       if (vis) {
@@ -3617,6 +4420,7 @@ export class BattleScene extends Phaser.Scene {
       this.stats.turns = this.turnNumber;
       this.rollWind(false);
       this.updateAcidRainForNewRound();
+      this.decrementFlaresForNewRound();
     }
     this.activePlayer = side;
     this.selectedWeapon = this.getActiveHumanWeapon();
@@ -3730,9 +4534,19 @@ export class BattleScene extends Phaser.Scene {
     const vx = Math.cos(muzzle.angleRad) * speed;
     const vy = Math.sin(muzzle.angleRad) * speed;
 
+    const shellTexKey =
+      shellType === 'he' && tank.id === 'player' && this.textures.exists('shell-he-custom')
+        ? 'shell-he-custom'
+        : shellType === 'he' &&
+            tank.id === 'enemy' &&
+            this.gameMode === '2p' &&
+            this.textures.exists('shell-he-custom-p2')
+          ? 'shell-he-custom-p2'
+          : weapon.textureKey;
+
     const sprite = this.w(
       this.add
-        .image(muzzle.x, muzzle.y, weapon.textureKey)
+        .image(muzzle.x, muzzle.y, shellTexKey)
         .setScale(weapon.spriteScale)
         .setRotation(muzzle.angleRad)
         .setDepth(32),
@@ -3762,20 +4576,40 @@ export class BattleScene extends Phaser.Scene {
       sprite,
     });
 
-    // Tank suspension squash-and-recover recoil + barrel kickback
-    vis.recoilDuration = 0.24;
-    vis.recoilTimer = 0.24;
-    vis.recoilIntensity = shellType === 'ap' ? 1.24 : shellType === 'he' ? 1.12 : 0.96;
+    // Tank barrel retraction + back-and-forth chassis recoil + suspension compression
+    vis.recoilDuration = shellType === 'flare' ? 0.36 : 0.52;
+    vis.recoilTimer = vis.recoilDuration;
+    const weaponRecoil =
+      shellType === 'flare'
+        ? 0.65
+        : shellType === 'ap'
+          ? 1.24
+          : shellType === 'he'
+            ? 1.12
+            : shellType === 'scatter'
+              ? 1.0
+              : 0.96;
+    vis.recoilIntensity = weaponRecoil * (0.86 + 0.24 * Phaser.Math.Clamp(power01, 0, 1));
 
-    // Muzzle blast sparks & sound
-    this.audio.playSfx(
-      'cannon_fire',
-      0.78,
-      shellType === 'ap' ? 1.18 : shellType === 'acid' ? 1.08 : shellType === 'scatter' ? 1.05 : 0.96,
+    // Muzzle blast sparks & reverberant cannon fire sound
+    this.audio.playCannonFire(
+      shellType === 'flare' ? 0.6 : 0.78,
+      shellType === 'flare'
+        ? 1.34
+        : shellType === 'ap'
+          ? 1.18
+          : shellType === 'acid'
+            ? 1.08
+            : shellType === 'scatter'
+              ? 1.05
+              : 0.96,
     );
-    this.cameras.main.shake(shellType === 'ap' ? 150 : 120, shellType === 'ap' ? 0.005 : 0.004);
+    this.cameras.main.shake(
+      shellType === 'flare' ? 80 : shellType === 'ap' ? 150 : 120,
+      shellType === 'flare' ? 0.0022 : shellType === 'ap' ? 0.005 : 0.004,
+    );
     this.spawnBurstParticles(muzzle.x, muzzle.y, 12, Math.cos(muzzle.angleRad) * 180, Math.sin(muzzle.angleRad) * 180, true);
-    this.lighting?.spawnMuzzleLight(muzzle.x, muzzle.y, shellType);
+    this.lighting?.spawnMuzzleLight(muzzle.x, muzzle.y, shellType, tank.id);
   }
 
   private splitScatterShell(parent: ProjectileState): void {
@@ -3785,6 +4619,7 @@ export class BattleScene extends Phaser.Scene {
     const half = (count - 1) * 0.5;
 
     this.audio.playSfx('explosion', 0.48, 1.45);
+    this.lighting?.spawnExplosionLight(parent.x, parent.y, 'scatter', true, 0.85, parent.owner);
     this.spawnBurstParticles(parent.x, parent.y, 14, parent.vx * 0.25, parent.vy * 0.25, true);
     this.spawnCallout(parent.x, parent.y - 26, 'AIRBURST!', '#ff9b66');
 
@@ -3873,11 +4708,50 @@ export class BattleScene extends Phaser.Scene {
 
       // Emit trail behind flying shell
       p.trailTimer += dt;
-      const trailInterval = p.shellType === 'ap' ? 0.015 : p.shellType === 'acid' ? 0.018 : p.isBomblet ? 0.032 : 0.024;
+      const trailInterval =
+        p.shellType === 'flare'
+          ? 0.016
+          : p.shellType === 'ap'
+            ? 0.015
+            : p.shellType === 'acid'
+              ? 0.018
+              : p.isBomblet
+                ? 0.032
+                : 0.024;
       if (p.trailTimer >= trailInterval) {
         p.trailTimer = 0;
-        if (p.shellType === 'ap') {
-          this.spawnParticle('spark-dot', p.x, p.y, -p.vx * 0.04, -p.vy * 0.04, 0.28, 0.55, 0.08, 0, 0x6be2ff);
+        if (p.shellType === 'flare') {
+          const flareDepth = this.nightMode ? 53.5 : 35;
+          this.spawnParticle(
+            'spark-dot',
+            p.x + (Math.random() - 0.5) * 5,
+            p.y + (Math.random() - 0.5) * 5,
+            -p.vx * 0.06 + (Math.random() - 0.5) * 28,
+            -p.vy * 0.06 - 10 + (Math.random() - 0.5) * 26,
+            0.34,
+            0.78,
+            0.1,
+            0.18,
+            Math.random() < 0.35 ? 0xff9e7a : 0xff3636,
+            { startAlpha: 0.96, depth: flareDepth },
+          );
+          if (Math.random() < 0.65) {
+            this.spawnParticle(
+              'smoke-puff',
+              p.x,
+              p.y,
+              -p.vx * 0.03 + this.windAccel * 0.16 + (Math.random() - 0.5) * 14,
+              -18 - Math.random() * 14,
+              0.52,
+              0.3,
+              0.82,
+              -0.06,
+              0x9a423e,
+              { startAlpha: 0.62, depth: flareDepth },
+            );
+          }
+        } else if (p.shellType === 'ap') {
+          this.spawnParticle('spark-dot-white', p.x, p.y, -p.vx * 0.04, -p.vy * 0.04, 0.28, 0.55, 0.08, 0, 0x58d5ff);
         } else if (p.shellType === 'acid') {
           this.spawnParticle(
             'acid-drop',
@@ -3895,6 +4769,22 @@ export class BattleScene extends Phaser.Scene {
             this.spawnParticle('smoke-puff', p.x, p.y, (Math.random() - 0.5) * 16, -14, 0.36, 0.28, 0.65, -0.05, 0x4db82e);
           }
         } else {
+          const customHeHex = p.shellType === 'he' ? this.getCustomHeShellColor(p.owner) : null;
+          if (customHeHex) {
+            const cNum = hexToNumber(customHeHex);
+            this.spawnParticle(
+              'spark-dot-white',
+              p.x,
+              p.y,
+              -p.vx * 0.04 + (Math.random() - 0.5) * 18,
+              -p.vy * 0.04 + (Math.random() - 0.5) * 18,
+              0.3,
+              0.68,
+              0.12,
+              0,
+              cNum,
+            );
+          }
           this.spawnParticle(
             'smoke-puff',
             p.x,
@@ -3941,8 +4831,18 @@ export class BattleScene extends Phaser.Scene {
           break;
         }
 
-        // 2. Heavy steel barrel ricochet (Acid shell detonates and melts barrels instead of ricocheting)
-        if (p.shellType === 'acid') {
+        // 2. Heavy steel barrel ricochet (Acid melts barrels; Flare plants on contact)
+        if (p.shellType === 'flare') {
+          const hitBarrel = this.checkBarrelCollision(p);
+          if (hitBarrel) {
+            this.plantFlare(p, prevX, prevY);
+            p.active = false;
+            p.sprite.destroy();
+            this.projectiles.splice(i, 1);
+            removed = true;
+            break;
+          }
+        } else if (p.shellType === 'acid') {
           const hitBarrel = this.checkBarrelCollision(p);
           if (hitBarrel) {
             this.detonateProjectile(p, p.x, p.y, null, false, hitBarrel);
@@ -3964,7 +4864,11 @@ export class BattleScene extends Phaser.Scene {
         const hitPlayer = this.checkTankHit(p, this.player);
         const hitEnemy = this.checkTankHit(p, this.enemy);
         if (hitPlayer || hitEnemy) {
-          this.detonateProjectile(p, p.x, p.y, hitPlayer ? this.player : this.enemy);
+          if (p.shellType === 'flare') {
+            this.plantFlare(p, prevX, prevY);
+          } else {
+            this.detonateProjectile(p, p.x, p.y, hitPlayer ? this.player : this.enemy);
+          }
           p.active = false;
           p.sprite.destroy();
           this.projectiles.splice(i, 1);
@@ -3975,7 +4879,14 @@ export class BattleScene extends Phaser.Scene {
         // 4. Collapsible shipping container collision
         const hitContainer = this.checkContainerCollision(p);
         if (hitContainer) {
-          if (p.shellType === 'ap' && p.penetrationLeft > 0) {
+          if (p.shellType === 'flare') {
+            this.plantFlare(p, prevX, prevY);
+            p.active = false;
+            p.sprite.destroy();
+            this.projectiles.splice(i, 1);
+            removed = true;
+            break;
+          } else if (p.shellType === 'ap' && p.penetrationLeft > 0) {
             if (!p.piercedContainers.includes(hitContainer.id)) {
               p.piercedContainers.push(hitContainer.id);
               this.damageSingleContainer(hitContainer, weapon.containerDirectDmg, p.x, p.y);
@@ -4015,7 +4926,14 @@ export class BattleScene extends Phaser.Scene {
         // 4b. Collapsible support trestle collision
         const hitSupport = this.checkSupportCollision(p);
         if (hitSupport) {
-          if (p.shellType === 'ap' && p.penetrationLeft > 0) {
+          if (p.shellType === 'flare') {
+            this.plantFlare(p, prevX, prevY);
+            p.active = false;
+            p.sprite.destroy();
+            this.projectiles.splice(i, 1);
+            removed = true;
+            break;
+          } else if (p.shellType === 'ap' && p.penetrationLeft > 0) {
             if (!p.piercedSupports.includes(hitSupport.id)) {
               p.piercedSupports.push(hitSupport.id);
               this.damageSingleSupport(hitSupport, weapon.containerDirectDmg, p.x, p.y);
@@ -4055,6 +4973,14 @@ export class BattleScene extends Phaser.Scene {
         // 4c. Collapsible armored fortification block collision
         const hitArmored = this.checkArmoredBlockCollision(p);
         if (hitArmored) {
+          if (p.shellType === 'flare') {
+            this.plantFlare(p, prevX, prevY);
+            p.active = false;
+            p.sprite.destroy();
+            this.projectiles.splice(i, 1);
+            removed = true;
+            break;
+          }
           const onCentralTower = Math.abs(hitArmored.x - this.terrain.getBarrierSpec().x) <= 155;
           if (p.shellType === 'ap' && p.penetrationLeft > 0) {
             if (!p.piercedArmoredBlocks.includes(hitArmored.id)) {
@@ -4097,7 +5023,14 @@ export class BattleScene extends Phaser.Scene {
         // 4d. Segmented central pillar level collision
         const hitBarrierSeg = this.checkBarrierSegmentCollision(p);
         if (hitBarrierSeg) {
-          if (p.shellType === 'ap' && p.penetrationLeft > 0) {
+          if (p.shellType === 'flare') {
+            this.plantFlare(p, prevX, prevY);
+            p.active = false;
+            p.sprite.destroy();
+            this.projectiles.splice(i, 1);
+            removed = true;
+            break;
+          } else if (p.shellType === 'ap' && p.penetrationLeft > 0) {
             if (!p.piercedBarrierSegments.includes(hitBarrierSeg.id)) {
               p.piercedBarrierSegments.push(hitBarrierSeg.id);
               this.damageSingleBarrierSegment(hitBarrierSeg, 62, p.x, p.y);
@@ -4145,7 +5078,14 @@ export class BattleScene extends Phaser.Scene {
           const mat = this.terrain.getMaterialAt(probeX, probeY);
 
           if (mat !== 0) {
-            if (p.shellType === 'ap' && mat !== 2 && p.penetrationLeft > 0) {
+            if (p.shellType === 'flare') {
+              this.plantFlare(p, prevX, prevY);
+              p.active = false;
+              p.sprite.destroy();
+              this.projectiles.splice(i, 1);
+              removed = true;
+              break;
+            } else if (p.shellType === 'ap' && mat !== 2 && p.penetrationLeft > 0) {
               const stepDist = Math.hypot(p.x - prevX, p.y - prevY);
               const boreRes = this.terrain.carveBoreSegment(prevX, prevY, p.x, p.y, weapon.boreRadius, true);
               if (!p.inSolid) {
@@ -4158,7 +5098,7 @@ export class BattleScene extends Phaser.Scene {
                   this.spawnCallout(probeX, probeY - 34, 'PIERCING!', '#58d5ff');
                 }
               } else if (Math.random() < 0.35) {
-                this.spawnParticle('spark-dot', p.x, p.y, -p.vx * 0.15, -p.vy * 0.15, 0.25, 0.65, 0.1, 0.4, 0x7ae2ff);
+                this.spawnParticle('spark-dot-white', p.x, p.y, -p.vx * 0.15, -p.vy * 0.15, 0.25, 0.65, 0.1, 0.4, 0x58d5ff);
               }
               p.penetrationLeft -= stepDist * (mat === 4 ? 1.05 : mat === 3 ? 1.0 : 0.95);
               p.boredDistance += stepDist;
@@ -4202,6 +5142,221 @@ export class BattleScene extends Phaser.Scene {
 
     if (this.projectiles.length === 0) {
       this.endProjectileTurn(turnOwner === 'player' ? 'enemy' : 'player');
+    }
+  }
+
+  private plantFlare(p: ProjectileState, x: number, y: number): void {
+    const fx = Phaser.Math.Clamp(x, 24, WORLD_W - 24);
+    const fy = Phaser.Math.Clamp(y, 24, WORLD_H - 16);
+    this.lastImpactX = Phaser.Math.Clamp(fx, 260, WORLD_W - 260);
+    this.lastImpactY = Phaser.Math.Clamp(fy, 160, 680);
+
+    // Planted slightly tilted upward so the glowing red tip stands out above the surface
+    const angleRad = -Math.PI * 0.5 + Phaser.Math.Clamp(p.vx * 0.00045, -0.42, 0.42);
+    const sprite = this.w(
+      this.add
+        .image(fx, fy - 3, 'shell-flare')
+        .setScale(0.095)
+        .setRotation(angleRad)
+        .setDepth(53.7),
+    );
+
+    this.flares.push({
+      id: this.nextFlareId++,
+      x: fx,
+      y: fy - 3,
+      vy: 0,
+      grounded: true,
+      roundsLeft: 4,
+      phaseOffset: Math.random() * Math.PI * 2,
+      age: 0,
+      angleRad,
+      sprite,
+      smokeTimer: 0,
+      sparkTimer: 0,
+    });
+    this.lastFlaresPhysRev = -1;
+
+    // Crisp red ignition burst & hiss audio
+    const flareDepth = this.nightMode ? 53.6 : 36;
+    for (let i = 0; i < 16; i++) {
+      const a = -Math.PI * 0.9 + Math.random() * Math.PI * 0.8;
+      const spd = 45 + Math.random() * 135;
+      this.spawnParticle(
+        'spark-dot',
+        fx,
+        fy - 5,
+        Math.cos(a) * spd,
+        Math.sin(a) * spd,
+        0.38 + Math.random() * 0.25,
+        0.72,
+        0.1,
+        0.45,
+        i % 3 === 0 ? 0xffa88a : 0xff3636,
+        { startAlpha: 0.96, depth: flareDepth },
+      );
+    }
+    this.lighting?.spawnExplosionLight(fx, fy - 3, 'flare', true, 0.85, p.owner);
+    this.audio.playSfx('acid_sizzle_metal', 0.52, 1.32);
+    this.audio.playSfx('turret_click', 0.35, 1.4);
+    this.spawnCallout(fx, fy - 34, 'FLARE LIT! (4 RNDS)', '#ff6b6b');
+  }
+
+  private isFlareSupported(fx: number, fy: number): boolean {
+    if (fy >= BEDROCK_Y - 6) return true;
+    // Check terrain just below flare base
+    if (
+      this.terrain.getMaterialAt(fx, fy + 8) !== 0 ||
+      this.terrain.getMaterialAt(fx - 4, fy + 8) !== 0 ||
+      this.terrain.getMaterialAt(fx + 4, fy + 8) !== 0
+    ) {
+      return true;
+    }
+    // Check cover props directly below flare
+    for (const c of this.containers) {
+      if (c.hp > 0 && Math.abs(fx - c.x) <= c.width * 0.52 && fy + 8 >= c.y - c.height && fy <= c.y) {
+        return true;
+      }
+    }
+    for (const s of this.supports) {
+      if (s.hp > 0 && Math.abs(fx - s.x) <= s.width * 0.52 && fy + 8 >= s.y - s.height && fy <= s.y) {
+        return true;
+      }
+    }
+    for (const ab of this.armoredBlocks) {
+      if (ab.hp > 0 && Math.abs(fx - ab.x) <= ab.width * 0.52 && fy + 8 >= ab.y - ab.height && fy <= ab.y) {
+        return true;
+      }
+    }
+    for (const seg of this.barrierSegments) {
+      if (seg.hp > 0 && Math.abs(fx - seg.x) <= seg.width * 0.52 && fy + 8 >= seg.y - seg.height && fy <= seg.y) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private updateFlares(dt: number): void {
+    if (this.flares.length === 0) return;
+    const flareDepth = this.nightMode ? 53.5 : 35;
+    const combinedRev = this.getCombinedWorldRevision();
+    const checkSupport = this.lastFlaresPhysRev !== combinedRev;
+    let allGrounded = true;
+
+    for (let i = this.flares.length - 1; i >= 0; i--) {
+      const fl = this.flares[i];
+      fl.age += dt;
+
+      // Gravity if terrain/cover beneath flare was blasted away
+      if (!fl.grounded || checkSupport) {
+        const supported = this.isFlareSupported(fl.x, fl.y);
+        if (!supported) {
+          fl.grounded = false;
+          allGrounded = false;
+          fl.vy += GRAVITY * 0.72 * dt;
+          fl.y += fl.vy * dt;
+          if (fl.y > WORLD_H + 50) {
+            fl.sprite.destroy();
+            this.flares.splice(i, 1);
+            continue;
+          }
+          if (this.isFlareSupported(fl.x, fl.y)) {
+            fl.vy = 0;
+            fl.grounded = true;
+          }
+        } else {
+          fl.vy = 0;
+          fl.grounded = true;
+        }
+      }
+
+      const isFinalRound = fl.roundsLeft === 1;
+      // Subtle flicker pulse on the burning flare sprite itself (dimmer & erratic sputter on final round)
+      if (isFinalRound) {
+        const sputter =
+          Math.sin(fl.age * 23.4 + fl.phaseOffset * 2.7) * 0.14 +
+          Math.sin(fl.age * 51.9 + fl.phaseOffset * 4.3) * 0.1;
+        const drop = Math.sin(fl.age * 67.3 + fl.phaseOffset * 5.1) > 0.48 ? -0.22 : 0;
+        const alpha = Phaser.Math.Clamp(0.62 + sputter + drop, 0.28, 0.82);
+        const pulse = Phaser.Math.Clamp(0.88 + sputter * 0.45, 0.78, 0.96);
+        fl.sprite.setPosition(fl.x, fl.y).setScale(0.095 * pulse).setAlpha(alpha);
+      } else {
+        const pulse = 0.94 + Math.sin(fl.age * 28 + fl.phaseOffset) * 0.06;
+        fl.sprite.setPosition(fl.x, fl.y).setScale(0.095 * pulse).setAlpha(1);
+      }
+
+      // Continuous burning flare sparks & drifting red smoke wisps
+      fl.sparkTimer += dt;
+      const sparkInterval = isFinalRound ? 0.17 : 0.09;
+      if (fl.sparkTimer >= sparkInterval) {
+        fl.sparkTimer = 0;
+        const tipX = fl.x + Math.cos(fl.angleRad) * 9;
+        const tipY = fl.y + Math.sin(fl.angleRad) * 9;
+        this.spawnParticle(
+          'spark-dot',
+          tipX + (Math.random() - 0.5) * 3,
+          tipY + (Math.random() - 0.5) * 3,
+          this.windAccel * 0.25 + (Math.random() - 0.5) * 30,
+          -24 - Math.random() * 32,
+          0.3 + Math.random() * 0.16,
+          isFinalRound ? 0.48 : 0.58,
+          0.08,
+          0.25,
+          Math.random() < 0.3 ? 0xffb28c : 0xff3838,
+          { startAlpha: isFinalRound ? 0.58 : 0.94, depth: flareDepth },
+        );
+      }
+
+      fl.smokeTimer += dt;
+      if (fl.smokeTimer >= 0.2) {
+        fl.smokeTimer = 0;
+        const tipX = fl.x + Math.cos(fl.angleRad) * 10;
+        const tipY = fl.y + Math.sin(fl.angleRad) * 10;
+        this.spawnParticle(
+          'smoke-puff',
+          tipX,
+          tipY,
+          this.windAccel * 0.35 + (Math.random() - 0.5) * 16,
+          -26 - Math.random() * 14,
+          0.75,
+          0.24,
+          0.78,
+          -0.06,
+          isFinalRound ? 0x6e4a47 : 0x8f3a36,
+          { startAlpha: isFinalRound ? 0.38 : 0.45, depth: flareDepth },
+        );
+      }
+    }
+
+    if (allGrounded) {
+      this.lastFlaresPhysRev = combinedRev;
+    }
+  }
+
+  private decrementFlaresForNewRound(): void {
+    for (let i = this.flares.length - 1; i >= 0; i--) {
+      const fl = this.flares[i];
+      fl.roundsLeft -= 1;
+      if (fl.roundsLeft <= 0) {
+        // Burn out with a final wisp of grey smoke
+        for (let s = 0; s < 4; s++) {
+          this.spawnParticle(
+            'smoke-puff',
+            fl.x + (Math.random() - 0.5) * 8,
+            fl.y - 4,
+            this.windAccel * 0.2 + (Math.random() - 0.5) * 20,
+            -20 - Math.random() * 18,
+            0.7,
+            0.35,
+            0.95,
+            -0.04,
+            0x6a615c,
+            { startAlpha: 0.5, depth: this.nightMode ? 53.5 : 35 },
+          );
+        }
+        fl.sprite.destroy();
+        this.flares.splice(i, 1);
+      }
     }
   }
 
@@ -4364,13 +5519,13 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private getFlashTintForShell(shellType: ShellType): number | undefined {
-    if (shellType === 'ap') return 0xa6eeff;
+    if (shellType === 'ap') return 0x58d5ff;
     if (shellType === 'acid') return 0xc8ff82;
     return undefined;
   }
 
   private getEntityFlashColorForShell(shellType: ShellType): number {
-    if (shellType === 'ap') return 0x9ceeff;
+    if (shellType === 'ap') return 0x58d5ff;
     if (shellType === 'acid') return 0xb8ff7a;
     return 0xfff0b8;
   }
@@ -4395,10 +5550,10 @@ export class BattleScene extends Phaser.Scene {
     const tint = this.getFlashTintForShell(shellType);
     const scaleMult = (opts.isBomblet ? 0.68 : 1.0) * Phaser.Math.Clamp(opts.intensity, 0.5, 1.55);
 
-    // 1. Crisp bright white/amber core starburst flash
+    // 1. Crisp bright white/amber core starburst flash (white base when tinted so blue never shifts green)
     const core = this.w(
       this.add
-        .image(x, y, 'impact-flash-core')
+        .image(x, y, tint !== undefined ? 'impact-flash-core-white' : 'impact-flash-core')
         .setScale(0.38 * scaleMult)
         .setRotation(Math.random() * Math.PI * 0.5)
         .setAlpha(opts.directTank ? 1.0 : 0.92)
@@ -4421,7 +5576,7 @@ export class BattleScene extends Phaser.Scene {
     if (opts.directTank || opts.heavyCover) {
       const ring = this.w(
         this.add
-          .image(x, y, 'impact-shock-ring')
+          .image(x, y, tint !== undefined ? 'impact-shock-ring-white' : 'impact-shock-ring')
           .setScale(0.2 * scaleMult)
           .setAlpha(opts.directTank ? 0.95 : 0.78)
           .setBlendMode(Phaser.BlendModes.ADD)
@@ -4566,7 +5721,14 @@ export class BattleScene extends Phaser.Scene {
 
     // 1. Carve terrain crater (Acid causes minimal surface dent + stain)
     const craterRes = this.terrain.carveCrater(x, y, craterRadius, p.shellType);
-    this.lighting?.spawnExplosionLight(x, y, p.shellType, p.isBomblet);
+    this.lighting?.spawnExplosionLight(
+      x,
+      y,
+      p.shellType === 'ap' ? 'he' : p.shellType,
+      p.isBomblet,
+      p.shellType === 'ap' ? 0.8 : 1.0,
+      p.shellType === 'ap' ? undefined : p.owner,
+    );
     this.lighting?.checkDestructionFromBlast(
       x,
       y,
@@ -4626,7 +5788,12 @@ export class BattleScene extends Phaser.Scene {
       // 2b. Standard explosion animation & sound
       const boomScale = p.isBomblet ? 0.24 : p.shellType === 'he' ? 0.44 : 0.3;
       const boom = this.w(this.add.sprite(x, y, 'explosion-anim').setScale(boomScale).setDepth(45));
-      if (p.shellType === 'ap') boom.setTint(0x9ceeff);
+      if (p.shellType === 'he') {
+        const customHeHex = this.getCustomHeShellColor(p.owner);
+        if (customHeHex) {
+          boom.setTint(hexToNumber(customHeHex));
+        }
+      }
       boom.play('explode');
       boom.once('animationcomplete', () => boom.destroy());
 
@@ -4914,6 +6081,7 @@ export class BattleScene extends Phaser.Scene {
     s.hpBg.destroy();
     s.hpBar.destroy();
     this.supports.splice(index, 1);
+    this.worldStructureRevision++;
   }
 
   private damageSingleContainer(c: ContainerBlock, dmg: number, bx: number, by: number): void {
@@ -4990,6 +6158,7 @@ export class BattleScene extends Phaser.Scene {
     c.hpBg.destroy();
     c.hpBar.destroy();
     this.containers.splice(index, 1);
+    this.worldStructureRevision++;
   }
 
   private damageSingleArmoredBlock(ab: ArmoredBlockEntity, dmg: number, bx: number, by: number): void {
@@ -5073,6 +6242,7 @@ export class BattleScene extends Phaser.Scene {
     ab.hpBg.destroy();
     ab.hpBar.destroy();
     this.armoredBlocks.splice(index, 1);
+    this.worldStructureRevision++;
   }
 
   private damageSingleBarrierSegment(seg: BarrierSegment, dmg: number, bx: number, by: number): void {
@@ -5151,6 +6321,7 @@ export class BattleScene extends Phaser.Scene {
     seg.hpBg.destroy();
     seg.hpBar.destroy();
     this.barrierSegments.splice(index, 1);
+    this.worldStructureRevision++;
   }
 
   private applySplashDamage(
@@ -5360,7 +6531,7 @@ export class BattleScene extends Phaser.Scene {
       crossRatio: 0.85,
       force: true,
     });
-    this.finalFlashOverlay?.setFillStyle(0xfff6dc, 0.78);
+    this.finalFlashOverlay?.setVisible(true).setFillStyle(0xfff6dc, 0.78);
     this.spawnImpactFlash(tank.x, tank.y - 24, 'he', {
       intensity: 1.55,
       directTank: true,
@@ -5370,7 +6541,7 @@ export class BattleScene extends Phaser.Scene {
 
     // 4. Carve a scorched blast crater under the destroyed tank
     this.terrain.carveCrater(tank.x, tank.y - 4, 42, 'he');
-    this.lighting?.spawnExplosionLight(tank.x, tank.y - 24, 'he', false, 1.35);
+    this.lighting?.spawnExplosionLight(tank.x, tank.y - 24, 'he', false, 1.42, undefined, 1.25);
     this.lighting?.checkDestructionFromBlast(
       tank.x,
       tank.y - 16,
@@ -5413,7 +6584,12 @@ export class BattleScene extends Phaser.Scene {
     // Fade full-screen bright impact flash smoothly
     if (fb.flashAlpha > 0) {
       fb.flashAlpha = Math.max(0, fb.flashAlpha - dt * 2.15);
-      this.finalFlashOverlay?.setFillStyle(0xfff6dc, fb.flashAlpha);
+      if (fb.flashAlpha <= 0.001) {
+        fb.flashAlpha = 0;
+        this.finalFlashOverlay?.setVisible(false);
+      } else {
+        this.finalFlashOverlay?.setVisible(true).setFillStyle(0xfff6dc, fb.flashAlpha);
+      }
     }
 
     // Track resting tank position in case the crater caused it to settle slightly lower
@@ -5438,9 +6614,9 @@ export class BattleScene extends Phaser.Scene {
         force: true,
       });
       fb.flashAlpha = Math.max(fb.flashAlpha, 0.45);
-      this.finalFlashOverlay?.setFillStyle(0xfff0c8, fb.flashAlpha);
+      this.finalFlashOverlay?.setVisible(true).setFillStyle(0xfff0c8, fb.flashAlpha);
       this.spawnShockwaveRing(ox, oy, 0.2, 3.15, 480, 0xffaa44, 0.92);
-      this.lighting?.spawnExplosionLight(ox, oy, 'he', false, 1.3);
+      this.lighting?.spawnExplosionLight(ox, oy, 'he', false, 1.38, undefined, 1.25);
 
       const secondBoom = this.w(this.add.sprite(ox, oy, 'explosion-anim').setScale(1.02).setDepth(50));
       secondBoom.play('explode');
@@ -5462,9 +6638,9 @@ export class BattleScene extends Phaser.Scene {
         force: true,
       });
       fb.flashAlpha = Math.max(fb.flashAlpha, 0.28);
-      this.finalFlashOverlay?.setFillStyle(0xffe0b2, fb.flashAlpha);
+      this.finalFlashOverlay?.setVisible(true).setFillStyle(0xffe0b2, fb.flashAlpha);
       this.spawnShockwaveRing(ox, oy, 0.18, 2.45, 440, 0xff6622, 0.84);
-      this.lighting?.spawnExplosionLight(ox, oy, 'he', false, 1.25);
+      this.lighting?.spawnExplosionLight(ox, oy, 'he', false, 1.35, undefined, 1.4);
 
       const thirdBoom = this.w(this.add.sprite(ox, oy, 'explosion-anim').setScale(1.18).setDepth(51));
       thirdBoom.play('explode');
@@ -5609,12 +6785,22 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private updateBarrierPhysics(dt: number): void {
+    const combinedRev = this.getCombinedWorldRevision();
+    if (this.lastBarrierPhysRev === combinedRev) {
+      return;
+    }
+
     this.barrierSegments.sort((a, b) => b.y - a.y);
+    let anyActive = false;
 
     for (let i = 0; i < this.barrierSegments.length; i++) {
       const seg = this.barrierSegments[i];
-      if (seg.hp <= 0) continue;
+      if (seg.hp <= 0) {
+        anyActive = true;
+        continue;
+      }
 
+      const prevY = seg.y;
       const terrainSup = this.terrain.queryContainerGroundSupport(seg.x, seg.y, seg.width);
       let supportY = terrainSup.groundY;
 
@@ -5643,6 +6829,7 @@ export class BattleScene extends Phaser.Scene {
           seg.vy = 0;
         }
       } else {
+        anyActive = true;
         if (seg.grounded) {
           seg.grounded = false;
           seg.fallStartY = seg.y;
@@ -5665,6 +6852,11 @@ export class BattleScene extends Phaser.Scene {
         }
       }
 
+      if (Math.abs(seg.y - prevY) > 0.05) {
+        anyActive = true;
+        this.worldStructureRevision++;
+      }
+
       if (seg.hp > 0) {
         const segDepth = 19 + seg.level * 0.05;
         seg.sprite.setPosition(seg.x, seg.y).setDepth(segDepth);
@@ -5683,34 +6875,49 @@ export class BattleScene extends Phaser.Scene {
     for (let i = this.barrierSegments.length - 1; i >= 0; i--) {
       if (this.barrierSegments[i].hp <= 0) {
         this.destroyBarrierSegmentAt(i);
+        anyActive = true;
       }
+    }
+
+    if (!anyActive) {
+      this.lastBarrierPhysRev = this.getCombinedWorldRevision();
     }
   }
 
   private updateCollapsiblePropsPhysics(dt: number): void {
-    type PropItem =
-      | { kind: 'support'; obj: SupportBlock }
-      | { kind: 'container'; obj: ContainerBlock }
-      | { kind: 'armored'; obj: ArmoredBlockEntity };
+    const combinedRev = this.getCombinedWorldRevision();
+    if (this.lastPropsPhysRev === combinedRev) {
+      return;
+    }
 
-    const items: PropItem[] = [];
-    for (const s of this.supports) {
+    const items = this.propItemsScratch;
+    items.length = 0;
+    for (let i = 0; i < this.supports.length; i++) {
+      const s = this.supports[i];
       if (s.hp > 0) items.push({ kind: 'support', obj: s });
     }
-    for (const c of this.containers) {
+    for (let i = 0; i < this.containers.length; i++) {
+      const c = this.containers[i];
       if (c.hp > 0) items.push({ kind: 'container', obj: c });
     }
-    for (const ab of this.armoredBlocks) {
+    for (let i = 0; i < this.armoredBlocks.length; i++) {
+      const ab = this.armoredBlocks[i];
       if (ab.hp > 0) items.push({ kind: 'armored', obj: ab });
     }
 
     // Process lowest-to-highest across all collapsible types so multi-type stacks settle in 1 pass
     items.sort((a, b) => b.obj.y - a.obj.y);
+    let anyActive = false;
 
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       const obj = item.obj;
-      if (obj.hp <= 0) continue;
+      if (obj.hp <= 0) {
+        anyActive = true;
+        continue;
+      }
 
+      const prevY = obj.y;
       const terrainSup = this.terrain.queryContainerGroundSupport(obj.x, obj.y, obj.width);
       let supportY = terrainSup.groundY;
 
@@ -5770,10 +6977,16 @@ export class BattleScene extends Phaser.Scene {
           obj.y = supportY;
           obj.vy = 0;
           if (item.kind === 'container') {
-            item.obj.tiltAngle = Phaser.Math.Linear(item.obj.tiltAngle, 0, Math.min(1, dt * 14));
+            if (Math.abs(item.obj.tiltAngle) > 0.001) {
+              item.obj.tiltAngle = Phaser.Math.Linear(item.obj.tiltAngle, 0, Math.min(1, dt * 14));
+              anyActive = true;
+            } else {
+              item.obj.tiltAngle = 0;
+            }
           }
         }
       } else {
+        anyActive = true;
         if (obj.grounded) {
           obj.grounded = false;
           obj.fallStartY = obj.y;
@@ -5807,6 +7020,11 @@ export class BattleScene extends Phaser.Scene {
         }
       }
 
+      if (Math.abs(obj.y - prevY) > 0.05) {
+        anyActive = true;
+        this.worldStructureRevision++;
+      }
+
       if (obj.hp > 0) {
         const pDepth = Phaser.Math.Clamp(20 + (1000 - obj.y) * 0.001, 20, 21.8);
         if (item.kind === 'container') {
@@ -5834,13 +7052,26 @@ export class BattleScene extends Phaser.Scene {
     }
 
     for (let i = this.supports.length - 1; i >= 0; i--) {
-      if (this.supports[i].hp <= 0) this.destroySupportAt(i);
+      if (this.supports[i].hp <= 0) {
+        this.destroySupportAt(i);
+        anyActive = true;
+      }
     }
     for (let i = this.containers.length - 1; i >= 0; i--) {
-      if (this.containers[i].hp <= 0) this.destroyContainerAt(i);
+      if (this.containers[i].hp <= 0) {
+        this.destroyContainerAt(i);
+        anyActive = true;
+      }
     }
     for (let i = this.armoredBlocks.length - 1; i >= 0; i--) {
-      if (this.armoredBlocks[i].hp <= 0) this.destroyArmoredBlockAt(i);
+      if (this.armoredBlocks[i].hp <= 0) {
+        this.destroyArmoredBlockAt(i);
+        anyActive = true;
+      }
+    }
+
+    if (!anyActive) {
+      this.lastPropsPhysRev = this.getCombinedWorldRevision();
     }
   }
 
@@ -5995,6 +7226,19 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private updateTankPhysics(tank: TankState, dt: number): void {
+    const combinedRev = this.getCombinedWorldRevision();
+    const cache = this.tankPhysCache[tank.id];
+    if (
+      tank.grounded &&
+      tank.vy === 0 &&
+      cache.rev === combinedRev &&
+      cache.x === tank.x &&
+      cache.y === tank.y &&
+      Math.abs(tank.slopeAngle - cache.targetSlope) < 0.001
+    ) {
+      return;
+    }
+
     const maxClimbUp = tank.hp > 0 ? 38 : 6;
     const support = this.terrain.querySupport(tank.x, tank.y, 44, maxClimbUp);
     const cTop = this.getContainerTopUnder(tank.x, tank.y, 34);
@@ -6015,7 +7259,12 @@ export class BattleScene extends Phaser.Scene {
       }
       tank.y = groundY;
       tank.slopeAngle = Phaser.Math.Linear(tank.slopeAngle, slopeAngle, Math.min(1, dt * 14));
+      cache.x = tank.x;
+      cache.y = tank.y;
+      cache.rev = combinedRev;
+      cache.targetSlope = slopeAngle;
     } else {
+      cache.rev = -1;
       if (tank.grounded) {
         tank.grounded = false;
         tank.fallStartY = tank.y;
@@ -6047,7 +7296,15 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private updateBarrelPhysics(dt: number): void {
-    for (const b of this.barrels) {
+    const combinedRev = this.getCombinedWorldRevision();
+    if (this.lastBarrelsPhysRev === combinedRev) {
+      return;
+    }
+
+    let anyMoving = false;
+    for (let i = 0; i < this.barrels.length; i++) {
+      const b = this.barrels[i];
+      const prevY = b.y;
       const support = this.terrain.querySupport(b.x, b.y, b.width * 0.45, 6);
       const cTop = this.getContainerTopUnder(b.x, b.y, b.width * 0.4);
       const groundY = cTop !== null && cTop < support.groundY ? cTop : support.groundY;
@@ -6058,6 +7315,7 @@ export class BattleScene extends Phaser.Scene {
         b.vy = 0;
         b.grounded = true;
       } else {
+        anyMoving = true;
         b.grounded = false;
         b.vy += GRAVITY * dt;
         b.y += b.vy * dt;
@@ -6075,6 +7333,9 @@ export class BattleScene extends Phaser.Scene {
           b.grounded = true;
         }
       }
+      if (Math.abs(b.y - prevY) > 0.05) {
+        anyMoving = true;
+      }
       const bDepth = Phaser.Math.Clamp(22 + (1000 - b.y) * 0.001, 22, 22.9);
       b.sprite.setPosition(b.x, b.y).setDepth(bDepth);
       if (b.shadow) {
@@ -6083,6 +7344,10 @@ export class BattleScene extends Phaser.Scene {
           .setDepth(bDepth - 0.0005)
           .setVisible(b.grounded);
       }
+    }
+
+    if (!anyMoving) {
+      this.lastBarrelsPhysRev = combinedRev;
     }
   }
 
@@ -6142,15 +7407,34 @@ export class BattleScene extends Phaser.Scene {
     const startScaleY = opts?.startScaleY ?? startScale;
     const endScaleY = opts?.endScaleY ?? endScale;
     const startAlpha = opts?.startAlpha ?? 1;
-    const sprite = this.w(
-      this.add
-        .image(x, y, tex)
+    const depth = opts?.depth ?? 35;
+
+    let sprite = this.particlePool.pop();
+    if (sprite) {
+      if (sprite.texture.key !== tex) {
+        sprite.setTexture(tex);
+      }
+      sprite
+        .setVisible(true)
+        .setPosition(x, y)
         .setScale(startScale, startScaleY)
         .setAlpha(startAlpha)
-        .setDepth(opts?.depth ?? 35),
-    );
-    if (opts?.rotation !== undefined) sprite.setRotation(opts.rotation);
+        .setRotation(opts?.rotation ?? 0)
+        .setDepth(depth);
+    } else {
+      sprite = this.w(
+        this.add
+          .image(x, y, tex)
+          .setScale(startScale, startScaleY)
+          .setAlpha(startAlpha)
+          .setDepth(depth),
+      );
+      if (opts?.rotation !== undefined) sprite.setRotation(opts.rotation);
+    }
+
     if (tint !== undefined) sprite.setTint(tint);
+    else sprite.clearTint();
+
     this.particles.push({
       sprite,
       vx,
@@ -6198,12 +7482,25 @@ export class BattleScene extends Phaser.Scene {
       const frame = i % 4;
       const ang = -Math.PI * (0.15 + Math.random() * 0.7);
       const spd = 120 + Math.random() * maxSpeed;
-      const sprite = this.w(
-        this.add
-          .image(x, y, 'scrap-debris', frame)
-          .setScale(0.055 + Math.random() * 0.03)
-          .setDepth(36),
-      );
+      const sc = 0.055 + Math.random() * 0.03;
+      let sprite = this.debrisPool.pop();
+      if (sprite) {
+        sprite
+          .setVisible(true)
+          .setFrame(frame)
+          .setPosition(x, y)
+          .setScale(sc)
+          .setAlpha(1)
+          .setRotation(0)
+          .setDepth(36);
+      } else {
+        sprite = this.w(
+          this.add
+            .image(x, y, 'scrap-debris', frame)
+            .setScale(sc)
+            .setDepth(36),
+        );
+      }
       this.debris.push({
         sprite,
         vx: Math.cos(ang) * spd + (Math.random() - 0.5) * 90,
@@ -6216,12 +7513,21 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private updateDebrisAndParticles(dt: number): void {
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const pt = this.particles[i];
+    const particles = this.particles;
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
       pt.life -= dt;
       if (pt.life <= 0) {
-        pt.sprite.destroy();
-        this.particles.splice(i, 1);
+        if (this.particlePool.length < 260) {
+          pt.sprite.setVisible(false);
+          this.particlePool.push(pt.sprite);
+        } else {
+          pt.sprite.destroy();
+        }
+        const last = particles.pop()!;
+        if (i < particles.length) {
+          particles[i] = last;
+        }
         continue;
       }
       pt.vy += GRAVITY * pt.gravityFactor * dt;
@@ -6229,18 +7535,27 @@ export class BattleScene extends Phaser.Scene {
       pt.sprite.y += pt.vy * dt;
       const t = 1 - pt.life / pt.maxLife;
       pt.sprite.setScale(
-        Phaser.Math.Linear(pt.startScaleX, pt.endScaleX, t),
-        Phaser.Math.Linear(pt.startScaleY, pt.endScaleY, t),
+        pt.startScaleX + (pt.endScaleX - pt.startScaleX) * t,
+        pt.startScaleY + (pt.endScaleY - pt.startScaleY) * t,
       );
       pt.sprite.setAlpha(pt.startAlpha * (1 - t * 0.9));
     }
 
-    for (let i = this.debris.length - 1; i >= 0; i--) {
-      const d = this.debris[i];
+    const debris = this.debris;
+    for (let i = debris.length - 1; i >= 0; i--) {
+      const d = debris[i];
       d.life -= dt;
       if (d.life <= 0 || d.sprite.y > WORLD_H + 60) {
-        d.sprite.destroy();
-        this.debris.splice(i, 1);
+        if (this.debrisPool.length < 80) {
+          d.sprite.setVisible(false);
+          this.debrisPool.push(d.sprite);
+        } else {
+          d.sprite.destroy();
+        }
+        const last = debris.pop()!;
+        if (i < debris.length) {
+          debris[i] = last;
+        }
         continue;
       }
       d.vy += GRAVITY * dt;
@@ -6248,7 +7563,7 @@ export class BattleScene extends Phaser.Scene {
       d.sprite.y += d.vy * dt;
       d.sprite.rotation += d.vr * dt;
       if (d.life < 0.5) {
-        d.sprite.setAlpha(d.life / 0.5);
+        d.sprite.setAlpha(d.life * 2);
       }
     }
   }
@@ -6296,7 +7611,26 @@ export class BattleScene extends Phaser.Scene {
 
   private updateCamera(dt: number): void {
     const cam = this.cameras.main;
-    const activeProjs = this.projectiles.filter((pr) => pr.active);
+    let activeProjCount = 0;
+    let sumX = 0;
+    let sumY = 0;
+    let sumVx = 0;
+    let sumVy = 0;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const pr = this.projectiles[i];
+      if (!pr.active) continue;
+      activeProjCount++;
+      sumX += pr.x;
+      sumY += pr.y;
+      sumVx += pr.vx;
+      sumVy += pr.vy;
+      if (pr.x < minX) minX = pr.x;
+      if (pr.x > maxX) maxX = pr.x;
+      if (pr.y < minY) minY = pr.y;
+    }
     const peeking = this.isPeekingEnemy();
 
     if (this.screen === 'title') {
@@ -6307,28 +7641,11 @@ export class BattleScene extends Phaser.Scene {
       this.camTargetX = Phaser.Math.Clamp(this.finalBlast.x, 420, WORLD_W - 420);
       this.camTargetY = Phaser.Math.Clamp(this.finalBlast.y - 72, 200, 680);
       this.camZoomTarget = this.baseZoom * (this.finalBlast.active ? 1.12 : 1.04);
-    } else if (activeProjs.length > 0) {
-      let sumX = 0;
-      let sumY = 0;
-      let sumVx = 0;
-      let sumVy = 0;
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let minY = Infinity;
-      for (const pr of activeProjs) {
-        sumX += pr.x;
-        sumY += pr.y;
-        sumVx += pr.vx;
-        sumVy += pr.vy;
-        if (pr.x < minX) minX = pr.x;
-        if (pr.x > maxX) maxX = pr.x;
-        if (pr.y < minY) minY = pr.y;
-      }
-      const n = activeProjs.length;
-      const cx = sumX / n;
-      const cy = sumY / n;
-      const avx = sumVx / n;
-      const avy = sumVy / n;
+    } else if (activeProjCount > 0) {
+      const cx = sumX / activeProjCount;
+      const cy = sumY / activeProjCount;
+      const avx = sumVx / activeProjCount;
+      const avy = sumVy / activeProjCount;
 
       const leadX = Phaser.Math.Clamp(avx * 0.12, -160, 160);
       const leadY = Phaser.Math.Clamp(avy * 0.08, -100, 100);
@@ -6336,7 +7653,7 @@ export class BattleScene extends Phaser.Scene {
       this.camTargetY = Phaser.Math.Clamp(cy + leadY, -200, 680);
 
       const altFactor = minY < 220 ? Phaser.Math.Clamp((220 - minY) / 600, 0, 0.22) : 0;
-      const spreadFactor = n > 1 ? Phaser.Math.Clamp((maxX - minX) / 1400, 0, 0.18) : 0;
+      const spreadFactor = activeProjCount > 1 ? Phaser.Math.Clamp((maxX - minX) / 1400, 0, 0.18) : 0;
       this.camZoomTarget = this.baseZoom * (1 - Math.max(altFactor, spreadFactor));
     } else if (this.phase === 'settling') {
       this.camTargetX = Phaser.Math.Clamp(this.lastImpactX, 420, WORLD_W - 420);
@@ -6364,7 +7681,7 @@ export class BattleScene extends Phaser.Scene {
     }
 
     const lerpRate =
-      activeProjs.length > 0 ? Math.min(1, dt * 8.5) : peeking ? Math.min(1, dt * 6.0) : Math.min(1, dt * 4.5);
+      activeProjCount > 0 ? Math.min(1, dt * 8.5) : peeking ? Math.min(1, dt * 6.0) : Math.min(1, dt * 4.5);
     const nextZoom = Phaser.Math.Linear(cam.zoom, this.camZoomTarget, Math.min(1, dt * 3.5));
     cam.setZoom(nextZoom);
 
@@ -6394,13 +7711,24 @@ export class BattleScene extends Phaser.Scene {
     this.lastCamShakeX = shakeX;
     this.lastCamShakeY = shakeY;
     cam.centerOn(nx + shakeX, ny + shakeY);
+
+    // Frustum-cull off-screen 256x512 terrain chunks
+    const zoom = cam.zoom || 1;
+    const halfW = (cam.width / zoom) * 0.5;
+    const halfH = (cam.height / zoom) * 0.5;
+    const cx = cam.scrollX + cam.width * 0.5;
+    const cy = cam.scrollY + cam.height * 0.5;
+    this.terrain?.updateChunkCulling(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
   }
 
   private drawAimGuide(): void {
-    this.trajectoryGfx.clear();
     const show = this.screen === 'playing' && this.phase === 'player_aim';
     if (!show) {
-      this.chargeRing.setVisible(false);
+      if (this.lastAimStaticKey !== 'hidden') {
+        this.trajectoryGfx.clear();
+        this.chargeRing.setVisible(false);
+        this.lastAimStaticKey = 'hidden';
+      }
       return;
     }
 
@@ -6408,10 +7736,18 @@ export class BattleScene extends Phaser.Scene {
     const activeVis = this.activePlayer === 'player' ? this.playerVis : this.enemyVis;
     const activeWeapon = this.getActiveHumanWeapon();
     const weapon = WEAPONS[activeWeapon];
+    const customHeHex = activeWeapon === 'he' ? this.getCustomHeShellColor(activeTank.id) : null;
+    const weaponColorNum = customHeHex ? hexToNumber(customHeHex) : weapon.colorNum;
     const muzzle = this.getMuzzleWorldPos(activeTank, activeVis);
 
     if (!this.isCharging) {
       this.chargeRing.setVisible(false);
+      const staticKey = `${Math.round(muzzle.x * 2)}:${Math.round(muzzle.y * 2)}:${Math.round(muzzle.angleRad * 500)}:${weaponColorNum}`;
+      if (this.lastAimStaticKey === staticKey) {
+        return;
+      }
+      this.lastAimStaticKey = staticKey;
+      this.trajectoryGfx.clear();
       for (let i = 0; i < 5; i++) {
         const dist = (i + 1) * 16;
         const gx = muzzle.x + Math.cos(muzzle.angleRad) * dist;
@@ -6420,7 +7756,7 @@ export class BattleScene extends Phaser.Scene {
         const r = 4.2 - i * 0.45;
         this.trajectoryGfx.fillStyle(0x1b120d, alpha * 0.85);
         this.trajectoryGfx.fillCircle(gx, gy, r + 1.5);
-        this.trajectoryGfx.fillStyle(weapon.colorNum, alpha);
+        this.trajectoryGfx.fillStyle(weaponColorNum, alpha);
         this.trajectoryGfx.fillCircle(gx, gy, r);
       }
       return;
@@ -6432,14 +7768,23 @@ export class BattleScene extends Phaser.Scene {
     this.chargeRing.setScale(1.0 + this.chargePower01 * 1.7);
     this.chargeRing.setAlpha(0.55 + this.chargePower01 * 0.4);
     this.chargeRing.setTint(
-      this.selectedWeapon === 'ap'
+      activeWeapon === 'ap'
         ? 0x58d5ff
-        : this.selectedWeapon === 'acid'
+        : activeWeapon === 'acid'
           ? 0x7dff4a
-          : this.chargePower01 > 0.78
-            ? 0xff4d32
-            : weapon.colorNum,
+          : activeWeapon === 'flare'
+            ? 0xff4242
+            : this.chargePower01 > 0.78 && !customHeHex
+              ? 0xff4d32
+              : weaponColorNum,
     );
+
+    const chargeKey = `c:${Math.round(muzzle.x * 2)}:${Math.round(muzzle.y * 2)}:${Math.round(muzzle.angleRad * 500)}:${Math.round(this.chargePower01 * 150)}:${activeWeapon}:${Math.round(this.windAccel)}`;
+    if (this.lastAimStaticKey === chargeKey) {
+      return;
+    }
+    this.lastAimStaticKey = chargeKey;
+    this.trajectoryGfx.clear();
 
     const power = Phaser.Math.Clamp(this.chargePower01, 0.08, 1);
     const baseSpeed = MIN_LAUNCH_SPEED + (MAX_LAUNCH_SPEED - MIN_LAUNCH_SPEED) * power;
@@ -6451,10 +7796,22 @@ export class BattleScene extends Phaser.Scene {
 
     const maxPreviewTime = (this.selectedWeapon === 'ap' ? 0.55 : 0.4) + power * 1.18;
     const stepDt = 0.042;
-    const points: { x: number; y: number }[] = [{ x: px, y: py }];
-    const borePoints: { x: number; y: number }[] = [];
-    let impactPoint: { x: number; y: number } | null = null;
-    let splitPoint: { x: number; y: number; vx: number; vy: number } | null = null;
+    const ptsX = this.aimPtsX;
+    const ptsY = this.aimPtsY;
+    const boreX = this.aimBoreX;
+    const boreY = this.aimBoreY;
+    let ptsLen = 1;
+    let boreLen = 0;
+    ptsX[0] = px;
+    ptsY[0] = py;
+    let hasImpact = false;
+    let impactX = 0;
+    let impactY = 0;
+    let hasSplit = false;
+    let splitX = 0;
+    let splitY = 0;
+    let splitVx = 0;
+    let splitVy = 0;
 
     let penLeft = weapon.penetrationBudget;
     let inBore = false;
@@ -6464,8 +7821,12 @@ export class BattleScene extends Phaser.Scene {
       const subDt = stepDt / subSteps;
       let hit = false;
 
-      if (this.selectedWeapon === 'scatter' && !splitPoint && ((t >= 0.24 && vy >= 35) || t >= 0.62)) {
-        splitPoint = { x: px, y: py, vx, vy };
+      if (this.selectedWeapon === 'scatter' && !hasSplit && ((t >= 0.24 && vy >= 35) || t >= 0.62)) {
+        hasSplit = true;
+        splitX = px;
+        splitY = py;
+        splitVx = vx;
+        splitVy = vy;
         break;
       }
 
@@ -6483,20 +7844,24 @@ export class BattleScene extends Phaser.Scene {
         }
 
         let hitObstacle = false;
-        for (const b of this.barrels) {
+        for (let i = 0; i < this.barrels.length; i++) {
+          const b = this.barrels[i];
           if (Math.abs(px - b.x) <= b.width * 0.52 && Math.abs(py - (b.y - b.height * 0.5)) <= b.height * 0.52) {
             hitObstacle = true;
             break;
           }
         }
         if (hitObstacle) {
-          impactPoint = { x: px, y: py };
+          hasImpact = true;
+          impactX = px;
+          impactY = py;
           hit = true;
           break;
         }
 
         let hitContainer = false;
-        for (const c of this.containers) {
+        for (let i = 0; i < this.containers.length; i++) {
+          const c = this.containers[i];
           if (c.hp <= 0) continue;
           if (Math.abs(px - c.x) <= c.width * 0.5 && py >= c.y - c.height && py <= c.y) {
             hitContainer = true;
@@ -6507,7 +7872,9 @@ export class BattleScene extends Phaser.Scene {
           if (this.selectedWeapon === 'ap' && penLeft > 0) {
             if (!inBore) {
               inBore = true;
-              impactPoint = { x: px, y: py };
+              hasImpact = true;
+              impactX = px;
+              impactY = py;
             }
             penLeft -= Math.hypot(px - prevX, py - prevY) * 1.4;
             if (penLeft <= 0) {
@@ -6515,14 +7882,17 @@ export class BattleScene extends Phaser.Scene {
               break;
             }
           } else {
-            impactPoint = { x: px, y: py };
+            hasImpact = true;
+            impactX = px;
+            impactY = py;
             hit = true;
             break;
           }
         }
 
         let hitSupport = false;
-        for (const sup of this.supports) {
+        for (let i = 0; i < this.supports.length; i++) {
+          const sup = this.supports[i];
           if (sup.hp <= 0) continue;
           if (Math.abs(px - sup.x) <= sup.width * 0.5 && py >= sup.y - sup.height && py <= sup.y) {
             hitSupport = true;
@@ -6533,7 +7903,9 @@ export class BattleScene extends Phaser.Scene {
           if (this.selectedWeapon === 'ap' && penLeft > 0) {
             if (!inBore) {
               inBore = true;
-              impactPoint = { x: px, y: py };
+              hasImpact = true;
+              impactX = px;
+              impactY = py;
             }
             penLeft -= Math.hypot(px - prevX, py - prevY) * 1.1;
             if (penLeft <= 0) {
@@ -6541,14 +7913,17 @@ export class BattleScene extends Phaser.Scene {
               break;
             }
           } else {
-            impactPoint = { x: px, y: py };
+            hasImpact = true;
+            impactX = px;
+            impactY = py;
             hit = true;
             break;
           }
         }
 
         let hitArmored = false;
-        for (const ab of this.armoredBlocks) {
+        for (let i = 0; i < this.armoredBlocks.length; i++) {
+          const ab = this.armoredBlocks[i];
           if (ab.hp <= 0) continue;
           if (Math.abs(px - ab.x) <= ab.width * 0.5 && py >= ab.y - ab.height && py <= ab.y) {
             hitArmored = true;
@@ -6559,7 +7934,9 @@ export class BattleScene extends Phaser.Scene {
           if (this.selectedWeapon === 'ap' && penLeft > 0) {
             if (!inBore) {
               inBore = true;
-              impactPoint = { x: px, y: py };
+              hasImpact = true;
+              impactX = px;
+              impactY = py;
             }
             penLeft -= Math.hypot(px - prevX, py - prevY) * 1.05;
             if (penLeft <= 0) {
@@ -6567,14 +7944,17 @@ export class BattleScene extends Phaser.Scene {
               break;
             }
           } else {
-            impactPoint = { x: px, y: py };
+            hasImpact = true;
+            impactX = px;
+            impactY = py;
             hit = true;
             break;
           }
         }
 
         let hitBarrierSeg = false;
-        for (const seg of this.barrierSegments) {
+        for (let i = 0; i < this.barrierSegments.length; i++) {
+          const seg = this.barrierSegments[i];
           if (seg.hp <= 0) continue;
           if (Math.abs(px - seg.x) <= seg.width * 0.5 && py >= seg.y - seg.height && py <= seg.y) {
             hitBarrierSeg = true;
@@ -6585,7 +7965,9 @@ export class BattleScene extends Phaser.Scene {
           if (this.selectedWeapon === 'ap' && penLeft > 0) {
             if (!inBore) {
               inBore = true;
-              impactPoint = { x: px, y: py };
+              hasImpact = true;
+              impactX = px;
+              impactY = py;
             }
             penLeft -= Math.hypot(px - prevX, py - prevY) * 1.0;
             if (penLeft <= 0) {
@@ -6593,7 +7975,9 @@ export class BattleScene extends Phaser.Scene {
               break;
             }
           } else {
-            impactPoint = { x: px, y: py };
+            hasImpact = true;
+            impactX = px;
+            impactY = py;
             hit = true;
             break;
           }
@@ -6605,7 +7989,9 @@ export class BattleScene extends Phaser.Scene {
             if (this.selectedWeapon === 'ap' && mat !== 2 && penLeft > 0) {
               if (!inBore) {
                 inBore = true;
-                impactPoint = { x: px, y: py };
+                hasImpact = true;
+                impactX = px;
+                impactY = py;
               }
               penLeft -= Math.hypot(px - prevX, py - prevY) * (mat === 4 ? 1.05 : 1.0);
               vx *= 0.992;
@@ -6615,7 +8001,9 @@ export class BattleScene extends Phaser.Scene {
                 break;
               }
             } else {
-              impactPoint = { x: px, y: py };
+              hasImpact = true;
+              impactX = px;
+              impactY = py;
               hit = true;
               break;
             }
@@ -6624,9 +8012,15 @@ export class BattleScene extends Phaser.Scene {
       }
 
       if (inBore) {
-        borePoints.push({ x: px, y: py });
-      } else {
-        points.push({ x: px, y: py });
+        if (boreLen < 64) {
+          boreX[boreLen] = px;
+          boreY[boreLen] = py;
+          boreLen++;
+        }
+      } else if (ptsLen < 64) {
+        ptsX[ptsLen] = px;
+        ptsY[ptsLen] = py;
+        ptsLen++;
       }
       if (hit) break;
     }
@@ -6636,119 +8030,129 @@ export class BattleScene extends Phaser.Scene {
         ? 0x58d5ff
         : this.selectedWeapon === 'acid'
           ? 0x7dff4a
-          : this.selectedWeapon === 'scatter'
-            ? 0xff8a4c
-            : power < 0.5
-              ? 0xf7cf66
-              : power < 0.82
-                ? 0xff9338
-                : 0xff5238;
+          : this.selectedWeapon === 'flare'
+            ? 0xff4242
+            : this.selectedWeapon === 'scatter'
+              ? 0xff8a4c
+              : power < 0.5
+                ? 0xf7cf66
+                : power < 0.82
+                  ? 0xff9338
+                  : 0xff5238;
 
-    // Draw dashed connecting curve segments behind trajectory nodes
-    for (let i = 0; i < points.length - 1; i++) {
-      const p0 = points[i];
-      const p1 = points[i + 1];
-      const frac = i / Math.max(1, points.length - 1);
-      const segAlpha = (1 - frac * 0.68) * 0.82;
-      this.trajectoryGfx.lineStyle(4, 0x1b120d, segAlpha * 0.65);
-      this.trajectoryGfx.beginPath();
-      this.trajectoryGfx.moveTo(p0.x, p0.y);
-      this.trajectoryGfx.lineTo(p1.x, p1.y);
-      this.trajectoryGfx.strokePath();
+    const g = this.trajectoryGfx;
 
-      this.trajectoryGfx.lineStyle(2.2, arcColor, segAlpha);
-      this.trajectoryGfx.beginPath();
-      this.trajectoryGfx.moveTo(p0.x, p0.y);
-      this.trajectoryGfx.lineTo(p1.x, p1.y);
-      this.trajectoryGfx.strokePath();
+    // Batched 2-pass connecting curve (dark outline + colored core) instead of 80 individual strokePath calls
+    if (ptsLen > 1) {
+      g.lineStyle(4, 0x1b120d, 0.45);
+      g.beginPath();
+      g.moveTo(ptsX[0], ptsY[0]);
+      for (let i = 1; i < ptsLen; i++) {
+        g.lineTo(ptsX[i], ptsY[i]);
+      }
+      g.strokePath();
+
+      g.lineStyle(2.2, arcColor, 0.72);
+      g.beginPath();
+      g.moveTo(ptsX[0], ptsY[0]);
+      for (let i = 1; i < ptsLen; i++) {
+        g.lineTo(ptsX[i], ptsY[i]);
+      }
+      g.strokePath();
     }
 
     // Draw trajectory beads along the predicted path
-    for (let i = 1; i < points.length; i++) {
-      const pt = points[i];
-      const frac = i / Math.max(1, points.length - 1);
+    const denom = Math.max(1, ptsLen - 1);
+    for (let i = 1; i < ptsLen; i++) {
+      const bx = ptsX[i];
+      const by = ptsY[i];
+      const frac = i / denom;
       const alpha = 0.96 - frac * 0.64;
       const radius = (this.selectedWeapon === 'ap' ? 3.8 : 4.6) - frac * 1.8;
 
-      this.trajectoryGfx.fillStyle(0x1b120d, alpha * 0.85);
-      this.trajectoryGfx.fillCircle(pt.x, pt.y, radius + 1.4);
+      g.fillStyle(0x1b120d, alpha * 0.85);
+      g.fillCircle(bx, by, radius + 1.4);
 
-      this.trajectoryGfx.fillStyle(i % 2 === 0 ? 0xfff5d4 : arcColor, alpha);
-      this.trajectoryGfx.fillCircle(pt.x, pt.y, radius);
+      g.fillStyle(i % 2 === 0 ? 0xfff5d4 : arcColor, alpha);
+      g.fillCircle(bx, by, radius);
     }
 
     // AP bore penetration preview line through barriers/terrain
-    if (this.selectedWeapon === 'ap' && borePoints.length > 0 && impactPoint) {
-      this.trajectoryGfx.lineStyle(3, 0x9cf0ff, 0.85);
-      this.trajectoryGfx.beginPath();
-      this.trajectoryGfx.moveTo(impactPoint.x, impactPoint.y);
-      for (const bp of borePoints) {
-        this.trajectoryGfx.lineTo(bp.x, bp.y);
+    if (this.selectedWeapon === 'ap' && boreLen > 0 && hasImpact) {
+      g.lineStyle(3, 0x9cf0ff, 0.85);
+      g.beginPath();
+      g.moveTo(impactX, impactY);
+      for (let i = 0; i < boreLen; i++) {
+        g.lineTo(boreX[i], boreY[i]);
       }
-      this.trajectoryGfx.strokePath();
+      g.strokePath();
 
-      const lastBp = borePoints[borePoints.length - 1];
-      this.trajectoryGfx.fillStyle(0x58d5ff, 0.92);
-      this.trajectoryGfx.fillCircle(lastBp.x, lastBp.y, 4.5);
+      g.fillStyle(0x58d5ff, 0.92);
+      g.fillCircle(boreX[boreLen - 1], boreY[boreLen - 1], 4.5);
     }
 
     // Scatter spread preview rays at predicted airburst node
-    if (this.selectedWeapon === 'scatter' && splitPoint) {
-      this.trajectoryGfx.lineStyle(3, 0x1b120d, 0.9);
-      this.trajectoryGfx.strokeCircle(splitPoint.x, splitPoint.y, 9);
-      this.trajectoryGfx.lineStyle(2, 0xffb36b, 0.95);
-      this.trajectoryGfx.strokeCircle(splitPoint.x, splitPoint.y, 9);
+    if (this.selectedWeapon === 'scatter' && hasSplit) {
+      g.lineStyle(3, 0x1b120d, 0.9);
+      g.strokeCircle(splitX, splitY, 9);
+      g.lineStyle(2, 0xffb36b, 0.95);
+      g.strokeCircle(splitX, splitY, 9);
 
-      const baseAng = Math.atan2(splitPoint.vy, splitPoint.vx);
-      const baseSpd = Math.hypot(splitPoint.vx, splitPoint.vy);
+      const baseAng = Math.atan2(splitVy, splitVx);
+      const baseSpd = Math.hypot(splitVx, splitVy);
       for (let bIdx = -2; bIdx <= 2; bIdx++) {
         const bAng = baseAng + bIdx * 0.105;
         const bSpd = baseSpd * (0.92 + (2 - Math.abs(bIdx)) * 0.04);
-        let bx = splitPoint.x;
-        let by = splitPoint.y;
+        let bx = splitX;
+        let by = splitY;
         let bvx = Math.cos(bAng) * bSpd;
         let bvy = Math.sin(bAng) * bSpd;
 
-        this.trajectoryGfx.lineStyle(2, 0xff9b66, 0.72);
-        this.trajectoryGfx.beginPath();
-        this.trajectoryGfx.moveTo(bx, by);
+        g.lineStyle(2, 0xff9b66, 0.72);
+        g.beginPath();
+        g.moveTo(bx, by);
         for (let k = 0; k < 7; k++) {
           const dtSub = 0.055;
           bvx += this.windAccel * weapon.windFactor * dtSub;
           bvy += GRAVITY * weapon.gravityScale * dtSub;
           bx += bvx * dtSub;
           by += bvy * dtSub;
-          this.trajectoryGfx.lineTo(bx, by);
+          g.lineTo(bx, by);
         }
-        this.trajectoryGfx.strokePath();
-        this.trajectoryGfx.fillStyle(0xffcb85, 0.9);
-        this.trajectoryGfx.fillCircle(bx, by, 3.2);
+        g.strokePath();
+        g.fillStyle(0xffcb85, 0.9);
+        g.fillCircle(bx, by, 3.2);
       }
     }
 
     // Draw predicted impact reticle (plus blast-radius ring for HE / splash ring for Acid)
-    if (impactPoint) {
-      this.trajectoryGfx.lineStyle(3, 0x1b120d, 0.85);
-      this.trajectoryGfx.strokeCircle(impactPoint.x, impactPoint.y, 10);
-      this.trajectoryGfx.lineStyle(2, arcColor, 0.95);
-      this.trajectoryGfx.strokeCircle(impactPoint.x, impactPoint.y, 10);
+    if (hasImpact) {
+      g.lineStyle(3, 0x1b120d, 0.85);
+      g.strokeCircle(impactX, impactY, 10);
+      g.lineStyle(2, arcColor, 0.95);
+      g.strokeCircle(impactX, impactY, 10);
 
       if (this.selectedWeapon === 'he') {
-        this.trajectoryGfx.lineStyle(1.5, arcColor, 0.45);
-        this.trajectoryGfx.strokeCircle(impactPoint.x, impactPoint.y, 34);
+        g.lineStyle(1.5, arcColor, 0.45);
+        g.strokeCircle(impactX, impactY, 34);
       } else if (this.selectedWeapon === 'acid') {
-        this.trajectoryGfx.lineStyle(1.8, arcColor, 0.42);
-        this.trajectoryGfx.strokeCircle(impactPoint.x, impactPoint.y, WEAPONS.acid.splashMaxRange);
+        g.lineStyle(1.8, arcColor, 0.42);
+        g.strokeCircle(impactX, impactY, WEAPONS.acid.splashMaxRange);
       }
     }
   }
 
   private syncHud(): void {
-    const showSplitHint =
-      this.phase === 'player_projectile' &&
-      this.projectiles.some(
-        (pr) => pr.active && pr.owner === this.activePlayer && pr.shellType === 'scatter' && !pr.isBomblet && !pr.hasSplit,
-      );
+    let showSplitHint = false;
+    if (this.phase === 'player_projectile') {
+      for (let i = 0; i < this.projectiles.length; i++) {
+        const pr = this.projectiles[i];
+        if (pr.active && pr.owner === this.activePlayer && pr.shellType === 'scatter' && !pr.isBomblet && !pr.hasSplit) {
+          showSplitHint = true;
+          break;
+        }
+      }
+    }
 
     if (this.phase !== 'player_aim' && (this.peekHeld || this.peekAutoTimer > 0)) {
       this.cancelPeek();
@@ -6772,6 +8176,11 @@ export class BattleScene extends Phaser.Scene {
       }
       peekVisible = oppOffScreen || peeking;
     }
+
+    const peekState = this.peekStateScratch;
+    peekState.visible = peekVisible;
+    peekState.side = this.peekSide;
+    peekState.active = peeking;
 
     this.hud.updateState(
       this.screen,
@@ -6797,7 +8206,7 @@ export class BattleScene extends Phaser.Scene {
       this.audio.isMuted(),
       this.audio.getBgmVolume(),
       this.audio.getSfxVolume(),
-      { visible: peekVisible, side: this.peekSide, active: peeking },
+      peekState,
       this.nightMode,
     );
   }
@@ -6822,6 +8231,8 @@ export class BattleScene extends Phaser.Scene {
             destroyedLightsCount: 0,
             shellLightsCount: 0,
             explosionLightsCount: 0,
+            flaresCount: 0,
+            flares: [],
             povLightActive: false,
             povLightOwner: 'none',
             lights: [],
@@ -6837,6 +8248,7 @@ export class BattleScene extends Phaser.Scene {
       sfxVolume: this.audio.getSfxVolume(),
       acidRainAudio: this.audio.getAcidRainAudioState(),
       difficulty: this.difficulty,
+      customization: { ...this.customization, p2: { ...this.customization.p2 } },
       mapVariant: this.terrain.getMapVariant(),
       mapName: this.terrain.getMapName(),
       selectedWeapon: this.getActiveHumanWeapon(),
@@ -6846,8 +8258,8 @@ export class BattleScene extends Phaser.Scene {
       turn: this.turnNumber,
       turnTimeLeft: Number(this.turnTimeLeft.toFixed(2)),
       turnTimeMax: TURN_TIME_LIMIT,
-      wind: this.getWindState(),
-      weather: this.getWeatherState(),
+      wind: this.getWindState(true),
+      weather: this.getWeatherState(true),
       score: Math.round(this.stats.playerDamageDealt),
       lives: Math.ceil(this.player.hp),
       isCharging: this.isCharging,
@@ -6986,6 +8398,15 @@ export class BattleScene extends Phaser.Scene {
       acidRainRoundsLeft: number;
       playerX: number;
       enemyX: number;
+      tankModel: TankCustomization['tankModel'];
+      mainColor: string;
+      secondaryColor: string;
+      shellColor: string;
+      p2TankModel: TankCustomization['tankModel'];
+      p2MainColor: string;
+      p2SecondaryColor: string;
+      p2ShellColor: string;
+      unlocked: boolean;
     }>,
   ): void {
     if (params.mapVariant !== undefined && params.mapVariant !== this.currentVariant) {
@@ -7002,6 +8423,36 @@ export class BattleScene extends Phaser.Scene {
     if (params.nightMode !== undefined) this.setNightMode(params.nightMode);
     if (params.difficulty !== undefined) this.setDifficulty(params.difficulty);
     if (params.selectedWeapon !== undefined) this.selectPlayerWeapon(params.selectedWeapon);
+    if (
+      params.tankModel !== undefined ||
+      params.mainColor !== undefined ||
+      params.secondaryColor !== undefined ||
+      params.shellColor !== undefined ||
+      params.p2TankModel !== undefined ||
+      params.p2MainColor !== undefined ||
+      params.p2SecondaryColor !== undefined ||
+      params.p2ShellColor !== undefined ||
+      params.unlocked !== undefined
+    ) {
+      this.customizationTouched = true;
+      this.customization = {
+        ...this.customization,
+        ...(params.tankModel !== undefined ? { tankModel: params.tankModel } : {}),
+        ...(params.mainColor !== undefined ? { mainColor: params.mainColor } : {}),
+        ...(params.secondaryColor !== undefined ? { secondaryColor: params.secondaryColor } : {}),
+        ...(params.shellColor !== undefined ? { shellColor: params.shellColor } : {}),
+        ...(params.unlocked !== undefined ? { unlocked: params.unlocked } : {}),
+        p2: {
+          ...this.customization.p2,
+          ...(params.p2TankModel !== undefined ? { tankModel: params.p2TankModel } : {}),
+          ...(params.p2MainColor !== undefined ? { mainColor: params.p2MainColor } : {}),
+          ...(params.p2SecondaryColor !== undefined ? { secondaryColor: params.p2SecondaryColor } : {}),
+          ...(params.p2ShellColor !== undefined ? { shellColor: params.p2ShellColor } : {}),
+        },
+      };
+      this.rebuildCustomPlayerTextures();
+      this.hud?.setCustomization(this.customization, false);
+    }
     if (params.windAccel !== undefined) {
       this.windAccel = Phaser.Math.Clamp(params.windAccel, -WIND_ACCEL_MAX, WIND_ACCEL_MAX);
     }

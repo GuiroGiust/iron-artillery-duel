@@ -4,9 +4,23 @@ export type GameMode = '1p' | '2p';
 
 export type AiDifficulty = 'recruit' | 'veteran' | 'ace';
 
-export type ShellType = 'he' | 'scatter' | 'ap' | 'acid';
+export type ShellType = 'he' | 'scatter' | 'ap' | 'acid' | 'flare';
 
 export type MapVariantId = 'scrap_canyon' | 'twin_gantries' | 'armored_citadel' | 'sunken_depot';
+
+export type TankModelId = 'vanguard' | 'ironclad' | 'bastion' | 'viper';
+
+export interface PlayerTankCustomization {
+  mainColor: string;
+  secondaryColor: string;
+  tankModel: TankModelId;
+  shellColor: string;
+}
+
+export interface TankCustomization extends PlayerTankCustomization {
+  unlocked: boolean;
+  p2: PlayerTankCustomization;
+}
 
 export type TurnPhase =
   | 'title'
@@ -167,6 +181,14 @@ export interface ScenarioLightDebug {
   status: ScenarioLightStatus;
 }
 
+export interface FlareDebugState {
+  id: number;
+  x: number;
+  y: number;
+  roundsLeft: number;
+  grounded: boolean;
+}
+
 export interface NightLightingDebugState {
   enabled: boolean;
   ambientDarkness: number;
@@ -177,6 +199,8 @@ export interface NightLightingDebugState {
   destroyedLightsCount: number;
   shellLightsCount: number;
   explosionLightsCount: number;
+  flaresCount: number;
+  flares: FlareDebugState[];
   povLightActive: boolean;
   povLightOwner: 'player' | 'enemy' | 'both' | 'none';
   lights: ScenarioLightDebug[];
@@ -227,6 +251,7 @@ export interface GameDebugState {
   sfxVolume: number;
   acidRainAudio: AcidRainAudioState;
   difficulty: AiDifficulty;
+  customization: TankCustomization;
   mapVariant: MapVariantId;
   mapName: string;
   selectedWeapon: ShellType;
@@ -336,6 +361,15 @@ export interface GameHandle {
       acidRainRoundsLeft: number;
       playerX: number;
       enemyX: number;
+      tankModel: TankModelId;
+      mainColor: string;
+      secondaryColor: string;
+      shellColor: string;
+      p2TankModel: TankModelId;
+      p2MainColor: string;
+      p2SecondaryColor: string;
+      p2ShellColor: string;
+      unlocked: boolean;
     }>,
   ): void;
 }

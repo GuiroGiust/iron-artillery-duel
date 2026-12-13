@@ -14,7 +14,7 @@ async function boot(): Promise<void> {
   const battleScene = new BattleScene();
 
   const game = new Phaser.Game({
-    type: Phaser.CANVAS,
+    type: Phaser.AUTO,
     parent: 'game-container',
     width: window.innerWidth || 1280,
     height: window.innerHeight || 720,
@@ -26,6 +26,7 @@ async function boot(): Promise<void> {
     render: {
       antialias: true,
       mipmapFilter: 'LINEAR_MIPMAP_LINEAR',
+      powerPreference: 'high-performance',
     },
     scene: [battleScene],
   });

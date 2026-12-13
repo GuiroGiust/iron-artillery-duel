@@ -1,10 +1,27 @@
 import Phaser from 'phaser';
 import {
+  applyTurretRimLighting,
+  DEFAULT_CUSTOMIZATION,
+  DEFAULT_P1_CUSTOMIZATION,
+  DEFAULT_P2_CUSTOMIZATION,
+  isSecretTankModel,
+  MAIN_COLOR_SWATCHES,
+  renderCustomizedShellCanvas,
+  renderCustomizedTankCanvas,
+  SECONDARY_COLOR_SWATCHES,
+  SHELL_COLOR_SWATCHES,
+  TANK_MODEL_ORDER,
+  TANK_MODEL_SPECS,
+} from './customization';
+import {
   AiDifficulty,
   GameMode,
   MatchStats,
+  PlayerTankCustomization,
   ScreenState,
   ShellType,
+  TankCustomization,
+  TankModelId,
   TankState,
   TurnPhase,
   WeatherState,
@@ -18,6 +35,7 @@ export interface HudCallbacks {
   onSelectMode: (mode: GameMode) => void;
   onSelectNightMode: (nightMode: boolean) => void;
   onSelectDifficulty: (difficulty: AiDifficulty) => void;
+  onCustomizationChanged: (custom: TankCustomization) => void;
   onConfirmHandoff: () => void;
   onSelectWeapon: (weapon: ShellType) => void;
   onToggleMute: () => boolean;
@@ -64,6 +82,7 @@ const WEAPON_ICON_SRC: Record<ShellType, string> = {
   scatter: 'assets/sprites/shell_scatter.png',
   ap: 'assets/sprites/shell_ap.png',
   acid: 'assets/sprites/shell_acid.png',
+  flare: 'assets/sprites/shell_flare.png',
 };
 
 const SVG_ARROW_LEFT =
@@ -157,7 +176,34 @@ export class GameHud {
   private diffButtons!: Record<AiDifficulty, HTMLButtonElement>;
   private diffDescEl!: HTMLElement;
   private p2SectionEl!: HTMLElement;
+  private p1BadgeSubEl!: HTMLElement;
+  private p2BadgeSubEl!: HTMLElement;
   private titleControlsLineEl!: HTMLElement;
+  private customizeBtn!: HTMLButtonElement;
+
+  private customBackdrop!: HTMLElement;
+  private customSubtitleEl!: HTMLElement;
+  private customTabButtons!: Record<'p1' | 'p2', HTMLButtonElement>;
+  private customPreviewCanvas!: HTMLCanvasElement;
+  private customModelCountEl!: HTMLElement;
+  private customModelGridEl!: HTMLElement;
+  private customModelButtons!: Record<TankModelId, { btn: HTMLButtonElement; thumb: HTMLCanvasElement }>;
+  private customMainValEl!: HTMLElement;
+  private customSecValEl!: HTMLElement;
+  private customShellValEl!: HTMLElement;
+  private customMainSwatches: HTMLButtonElement[] = [];
+  private customSecSwatches: HTMLButtonElement[] = [];
+  private customShellSwatches: HTMLButtonElement[] = [];
+  private customMainPicker!: HTMLInputElement;
+  private customSecPicker!: HTMLInputElement;
+  private customShellPicker!: HTMLInputElement;
+  private customization: TankCustomization = {
+    unlocked: DEFAULT_CUSTOMIZATION.unlocked,
+    ...DEFAULT_P1_CUSTOMIZATION,
+    p2: { ...DEFAULT_P2_CUSTOMIZATION },
+  };
+  private customTargetPlayer: 'p1' | 'p2' = 'p1';
+  private customMenuOpen = false;
 
   private handoffBackdrop!: HTMLElement;
   private handoffCardEl!: HTMLElement;
@@ -205,6 +251,19 @@ export class GameHud {
   private lastPeekVisible: boolean | null = null;
   private lastPeekSide: 'left' | 'right' | null = null;
   private lastPeekActive: boolean | null = null;
+  private lastVisibilityMask = -1;
+  private lastPlayerHpWidth = '';
+  private lastPlayerHpLow: boolean | null = null;
+  private lastEnemyHpWidth = '';
+  private lastTimerColor = '';
+  private lastTimerWidth = '';
+  private lastTimerBgColor = '';
+  private lastPowerBarColor = '';
+  private lastPowerBarWidth = '';
+  private lastShotMarkerVisible: boolean | null = null;
+  private lastShotMarkerLeft = '';
+  private lastHandoffKey = '';
+  private lastGoKey = '';
   private seenTouchPointer = false;
   private isTouchLayout = false;
   private weaponBarHidden = false;
@@ -755,10 +814,12 @@ export class GameHud {
     this.p2SectionEl.appendChild(this.el('div', 'modal-section-label', 'LOCAL PASS-AND-PLAY MATCHUP'));
     const p2Row = this.el('div', 'p2-matchup-row');
     const p1Badge = this.el('div', 'p2-badge');
-    p1Badge.append(this.el('div', 'p2-badge-title', 'PLAYER 1'), this.el('div', 'p2-badge-sub', 'NAVY TANK  •  LEFT'));
+    this.p1BadgeSubEl = this.el('div', 'p2-badge-sub', 'VANGUARD  •  LEFT');
+    p1Badge.append(this.el('div', 'p2-badge-title', 'PLAYER 1'), this.p1BadgeSubEl);
     const p2Vs = this.el('div', 'p2-vs', 'VS');
     const p2Badge = this.el('div', 'p2-badge p2');
-    p2Badge.append(this.el('div', 'p2-badge-title', 'PLAYER 2'), this.el('div', 'p2-badge-sub', 'RED TANK  •  RIGHT'));
+    this.p2BadgeSubEl = this.el('div', 'p2-badge-sub', 'BASTION  •  RIGHT');
+    p2Badge.append(this.el('div', 'p2-badge-title', 'PLAYER 2'), this.p2BadgeSubEl);
     p2Row.append(p1Badge, p2Vs, p2Badge);
     this.p2SectionEl.append(
       p2Row,
@@ -773,14 +834,172 @@ export class GameHud {
     );
     titleCard.appendChild(this.titleControlsLineEl);
 
+    const ctaRow = this.el('div', 'title-cta-row');
     const startBtn = this.el('button', 'primary-btn', 'START BATTLE');
     startBtn.type = 'button';
     startBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.cb.onStartGame();
     });
-    titleCard.appendChild(startBtn);
+
+    this.customizeBtn = this.el('button', 'customize-unlock-btn', 'CUSTOMIZE');
+    this.customizeBtn.type = 'button';
+    this.customizeBtn.setAttribute('aria-label', 'Open Tank Customization Menu');
+    this.customizeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.openCustomization();
+    });
+
+    ctaRow.append(startBtn, this.customizeBtn);
+    titleCard.appendChild(ctaRow);
     this.titleBackdrop.appendChild(titleCard);
+
+    // === TANK CUSTOMIZATION OVERLAY (P1 & P2 LOCAL) ===
+    this.customBackdrop = this.el('div', 'hud-modal-backdrop custom-bg hud-hidden');
+    const customCard = this.el('div', 'hud-modal-card custom-modal-card');
+    this.customSubtitleEl = this.el('div', 'modal-sub', 'PLAYER 1 ARMOURY  •  LIVE PREVIEW');
+    customCard.append(this.el('h2', 'modal-title', 'TANK CUSTOMIZATION'), this.customSubtitleEl);
+
+    // P1 / P2 Target Selector Tabs
+    const customTabs = this.el('div', 'custom-player-tabs');
+    const p1TabBtn = this.el('button', 'custom-player-tab active-p1', 'PLAYER 1');
+    p1TabBtn.type = 'button';
+    p1TabBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.setCustomTargetPlayer('p1');
+    });
+    const p2TabBtn = this.el('button', 'custom-player-tab', 'PLAYER 2 (2P LOCAL)');
+    p2TabBtn.type = 'button';
+    p2TabBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.setCustomTargetPlayer('p2');
+    });
+    customTabs.append(p1TabBtn, p2TabBtn);
+    this.customTabButtons = { p1: p1TabBtn, p2: p2TabBtn };
+    customCard.appendChild(customTabs);
+
+    const previewStage = this.el('div', 'custom-preview-stage');
+    this.customPreviewCanvas = document.createElement('canvas');
+    this.customPreviewCanvas.className = 'custom-preview-canvas';
+    this.customPreviewCanvas.width = 580;
+    this.customPreviewCanvas.height = 118;
+    previewStage.appendChild(this.customPreviewCanvas);
+    customCard.appendChild(previewStage);
+
+    // Tank Model Selector (Vanguard & Bastion by default; Ironclad & Viper last and hidden until unlocked)
+    const modelSection = this.el('div', 'custom-section');
+    const modelHeader = this.el('div', 'custom-section-header');
+    this.customModelCountEl = this.el('span', 'custom-section-val', '2 CHASSIS');
+    modelHeader.append(this.el('span', 'custom-section-title', 'TANK MODEL'), this.customModelCountEl);
+    this.customModelGridEl = this.el('div', 'custom-model-grid two-cols');
+    this.customModelButtons = {} as GameHud['customModelButtons'];
+    for (const mId of TANK_MODEL_ORDER) {
+      const spec = TANK_MODEL_SPECS[mId];
+      const btn = this.el('button', 'custom-model-btn');
+      btn.type = 'button';
+      btn.dataset.model = mId;
+
+      const thumb = document.createElement('canvas');
+      thumb.className = 'custom-model-thumb';
+      thumb.width = 160;
+      thumb.height = 74;
+
+      const nameEl = this.el('span', 'custom-model-name', spec.name);
+      const roleEl = this.el('span', 'custom-model-role', spec.role);
+      btn.append(thumb, nameEl, roleEl);
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (!this.customization.unlocked && isSecretTankModel(mId)) return;
+        this.applyCustomizationEdit({ tankModel: mId });
+      });
+      this.customModelGridEl.appendChild(btn);
+      this.customModelButtons[mId] = { btn, thumb };
+    }
+    modelSection.append(modelHeader, this.customModelGridEl);
+    customCard.appendChild(modelSection);
+
+    // Helper to build a color swatch + native color picker section
+    const buildColorSection = (
+      title: string,
+      swatches: { name: string; hex: string }[],
+      targetField: 'mainColor' | 'secondaryColor' | 'shellColor',
+      ariaLabel: string,
+    ): { section: HTMLElement; valEl: HTMLElement; buttons: HTMLButtonElement[]; picker: HTMLInputElement } => {
+      const section = this.el('div', 'custom-section');
+      const header = this.el('div', 'custom-section-header');
+      const valEl = this.el('span', 'custom-section-val', '');
+      header.append(this.el('span', 'custom-section-title', title), valEl);
+
+      const row = this.el('div', 'custom-swatch-row');
+      const buttons: HTMLButtonElement[] = [];
+      for (const sw of swatches) {
+        const sBtn = this.el('button', 'custom-swatch-btn');
+        sBtn.type = 'button';
+        sBtn.dataset.hex = sw.hex.toLowerCase();
+        sBtn.style.backgroundColor = sw.hex;
+        sBtn.title = sw.name;
+        sBtn.setAttribute('aria-label', `${ariaLabel}: ${sw.name}`);
+        sBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          this.applyCustomizationEdit({ [targetField]: sw.hex.toLowerCase() });
+        });
+        row.appendChild(sBtn);
+        buttons.push(sBtn);
+      }
+
+      const pickerWrap = this.el('label', 'custom-picker-wrap');
+      const picker = document.createElement('input');
+      picker.type = 'color';
+      picker.className = 'custom-color-input';
+      picker.setAttribute('aria-label', `Custom ${ariaLabel}`);
+      picker.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+      picker.addEventListener('input', (ev) => {
+        ev.stopPropagation();
+        this.applyCustomizationEdit({ [targetField]: picker.value.toLowerCase() });
+      });
+      pickerWrap.append(picker, this.el('span', 'custom-picker-label', 'CUSTOM'));
+      row.appendChild(pickerWrap);
+
+      section.append(header, row);
+      return { section, valEl, buttons, picker };
+    };
+
+    const mainSec = buildColorSection('TANK MAIN COLOUR', MAIN_COLOR_SWATCHES, 'mainColor', 'Main Tank Colour');
+    this.customMainValEl = mainSec.valEl;
+    this.customMainSwatches = mainSec.buttons;
+    this.customMainPicker = mainSec.picker;
+
+    const secSec = buildColorSection('TANK SECONDARY COLOUR', SECONDARY_COLOR_SWATCHES, 'secondaryColor', 'Secondary Tank Colour');
+    this.customSecValEl = secSec.valEl;
+    this.customSecSwatches = secSec.buttons;
+    this.customSecPicker = secSec.picker;
+
+    const shellSec = buildColorSection('EXPLOSIVE SHELL COLOUR', SHELL_COLOR_SWATCHES, 'shellColor', 'Explosive Shell Colour');
+    this.customShellValEl = shellSec.valEl;
+    this.customShellSwatches = shellSec.buttons;
+    this.customShellPicker = shellSec.picker;
+
+    customCard.append(mainSec.section, secSec.section, shellSec.section);
+
+    const customFooter = this.el('div', 'custom-footer-row');
+    const resetBtn = this.el('button', 'secondary-btn', 'RESET TO DEFAULT');
+    resetBtn.type = 'button';
+    resetBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const defaults = this.customTargetPlayer === 'p1' ? DEFAULT_P1_CUSTOMIZATION : DEFAULT_P2_CUSTOMIZATION;
+      this.applyCustomizationEdit({ ...defaults });
+    });
+
+    const backBtn = this.el('button', 'customize-unlock-btn', 'BACK TO MENU');
+    backBtn.type = 'button';
+    backBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.closeCustomization();
+    });
+
+    customFooter.append(resetBtn, backBtn);
+    customCard.appendChild(customFooter);
+    this.customBackdrop.appendChild(customCard);
 
     // === 2P TURN HANDOFF OVERLAY ===
     this.handoffBackdrop = this.el('div', 'hud-modal-backdrop hud-hidden');
@@ -931,6 +1150,7 @@ export class GameHud {
       this.flightPromptEl,
       this.peekBtn,
       this.titleBackdrop,
+      this.customBackdrop,
       this.handoffBackdrop,
       this.pauseBackdrop,
       this.goBackdrop,
@@ -939,10 +1159,330 @@ export class GameHud {
     this.refreshModeButtons();
     this.refreshNightButtons();
     this.refreshDifficultyButtons();
+    this.refreshCustomizationUi(false);
     this.refreshWeaponCards(false);
     this.syncBgmButton(false);
     this.syncMasterMuteButton(false);
     this.syncPauseButton(false);
+  }
+
+  public setCustomization(custom: TankCustomization, animateUnlock = false): void {
+    const wasUnlocked = this.customization.unlocked;
+    this.customization = {
+      ...custom,
+      p2: { ...custom.p2 },
+    };
+    this.refreshCustomizationUi(animateUnlock && !wasUnlocked && custom.unlocked);
+    this.refreshWeaponCards(false);
+  }
+
+  public isCustomizationOpen(): boolean {
+    return this.customMenuOpen;
+  }
+
+  public openCustomization(): void {
+    this.customMenuOpen = true;
+    this.titleBackdrop.classList.add('hud-hidden');
+    this.customBackdrop.classList.remove('hud-hidden');
+    this.refreshCustomizationUi(false);
+  }
+
+  public closeCustomization(): void {
+    if (!this.customMenuOpen) return;
+    this.customMenuOpen = false;
+    this.customBackdrop.classList.add('hud-hidden');
+    this.titleBackdrop.classList.remove('hud-hidden');
+  }
+
+  private setCustomTargetPlayer(target: 'p1' | 'p2'): void {
+    if (this.customTargetPlayer === target) return;
+    this.customTargetPlayer = target;
+    this.refreshCustomizationUi(false);
+  }
+
+  private getActiveCustomProfile(): PlayerTankCustomization {
+    return this.customTargetPlayer === 'p1' ? this.customization : this.customization.p2;
+  }
+
+  private applyCustomizationEdit(patch: Partial<PlayerTankCustomization>): void {
+    if (this.customTargetPlayer === 'p1') {
+      this.customization = {
+        ...this.customization,
+        ...patch,
+        p2: { ...this.customization.p2 },
+      };
+    } else {
+      this.customization = {
+        ...this.customization,
+        p2: {
+          ...this.customization.p2,
+          ...patch,
+        },
+      };
+    }
+    this.refreshCustomizationUi(false);
+    this.refreshWeaponCards(false);
+    this.cb.onCustomizationChanged({
+      ...this.customization,
+      p2: { ...this.customization.p2 },
+    });
+  }
+
+  private getTankSpriteSources(): {
+    vanguard: HTMLImageElement | HTMLCanvasElement | null;
+    ironclad: HTMLImageElement | HTMLCanvasElement | null;
+    bastion: HTMLImageElement | HTMLCanvasElement | null;
+    viper: HTMLImageElement | HTMLCanvasElement | null;
+    barrel: HTMLImageElement | HTMLCanvasElement | null;
+    shellHe: HTMLImageElement | HTMLCanvasElement | null;
+  } {
+    const getSrc = (key: string): HTMLImageElement | HTMLCanvasElement | null => {
+      if (!this.scene?.textures?.exists(key)) return null;
+      const img = this.scene.textures.get(key).getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined;
+      return img ?? null;
+    };
+    return {
+      vanguard: getSrc('player-hull'),
+      ironclad: getSrc('enemy-hull'),
+      bastion: getSrc('bastion-hull'),
+      viper: getSrc('viper-hull'),
+      barrel: getSrc('gun-barrel'),
+      shellHe: getSrc('shell-he'),
+    };
+  }
+
+  private refreshCustomizationUi(animateUnlock: boolean): void {
+    if (!this.customizeBtn) return;
+    const unlocked = this.customization.unlocked;
+    // CUSTOMIZE button is always available from the beginning
+    this.customizeBtn.classList.remove('hud-hidden');
+    if (animateUnlock && unlocked) {
+      this.customizeBtn.classList.remove('just-unlocked');
+      // Force reflow so keyframe animation replays cleanly
+      void this.customizeBtn.offsetWidth;
+      this.customizeBtn.classList.add('just-unlocked');
+    }
+
+    // Update 2P matchup chassis labels on title screen
+    if (this.p1BadgeSubEl) {
+      this.p1BadgeSubEl.textContent = `${TANK_MODEL_SPECS[this.customization.tankModel].name}  •  LEFT`;
+    }
+    if (this.p2BadgeSubEl) {
+      this.p2BadgeSubEl.textContent = `${TANK_MODEL_SPECS[this.customization.p2.tankModel].name}  •  RIGHT`;
+    }
+
+    const isP1 = this.customTargetPlayer === 'p1';
+    const activeProfile = this.getActiveCustomProfile();
+
+    if (this.customSubtitleEl) {
+      this.customSubtitleEl.textContent = isP1
+        ? 'PLAYER 1 ARMOURY  •  LIVE PREVIEW'
+        : 'PLAYER 2 ARMOURY (2P LOCAL)  •  LIVE PREVIEW';
+    }
+    if (this.customTabButtons) {
+      this.customTabButtons.p1.classList.toggle('active-p1', isP1);
+      this.customTabButtons.p1.classList.remove('active-p2');
+      this.customTabButtons.p2.classList.toggle('active-p2', !isP1);
+      this.customTabButtons.p2.classList.remove('active-p1');
+    }
+
+    if (this.customModelCountEl) {
+      this.customModelCountEl.textContent = unlocked ? '4 CHASSIS' : '2 CHASSIS';
+    }
+    if (this.customModelGridEl) {
+      this.customModelGridEl.classList.toggle('two-cols', !unlocked);
+    }
+
+    for (const mId of TANK_MODEL_ORDER) {
+      const entry = this.customModelButtons?.[mId];
+      if (entry) {
+        const hidden = !unlocked && isSecretTankModel(mId);
+        entry.btn.classList.toggle('hud-hidden', hidden);
+        entry.btn.classList.toggle('selected', activeProfile.tankModel === mId);
+      }
+    }
+
+    if (this.customMainValEl) {
+      this.customMainValEl.textContent = activeProfile.mainColor.toUpperCase();
+      this.customMainPicker.value = activeProfile.mainColor;
+      for (const b of this.customMainSwatches) {
+        b.classList.toggle('selected', b.dataset.hex === activeProfile.mainColor.toLowerCase());
+      }
+    }
+    if (this.customSecValEl) {
+      this.customSecValEl.textContent = activeProfile.secondaryColor.toUpperCase();
+      this.customSecPicker.value = activeProfile.secondaryColor;
+      for (const b of this.customSecSwatches) {
+        b.classList.toggle('selected', b.dataset.hex === activeProfile.secondaryColor.toLowerCase());
+      }
+    }
+    if (this.customShellValEl) {
+      this.customShellValEl.textContent = activeProfile.shellColor.toUpperCase();
+      this.customShellPicker.value = activeProfile.shellColor;
+      for (const b of this.customShellSwatches) {
+        b.classList.toggle('selected', b.dataset.hex === activeProfile.shellColor.toLowerCase());
+      }
+    }
+
+    if (this.customMenuOpen) {
+      this.renderModelThumbnails();
+      this.renderCustomizationPreview();
+    }
+  }
+
+  private renderModelThumbnails(): void {
+    const sources = this.getTankSpriteSources();
+    const activeProfile = this.getActiveCustomProfile();
+    const scratch = document.createElement('canvas');
+    scratch.width = 512;
+    scratch.height = 256;
+    const sctx = scratch.getContext('2d');
+    if (!sctx) return;
+
+    for (const mId of TANK_MODEL_ORDER) {
+      if (!this.customization.unlocked && isSecretTankModel(mId)) continue;
+      const entry = this.customModelButtons?.[mId];
+      if (!entry) continue;
+      const tctx = entry.thumb.getContext('2d');
+      if (!tctx) continue;
+
+      renderCustomizedTankCanvas(
+        sctx,
+        {
+          tankModel: mId,
+          mainColor: activeProfile.mainColor,
+          secondaryColor: activeProfile.secondaryColor,
+        },
+        sources,
+      );
+
+      tctx.clearRect(0, 0, entry.thumb.width, entry.thumb.height);
+      // Crop tightly around the tank silhouette (x: 68..444, y: 58..254)
+      tctx.drawImage(scratch, 68, 58, 376, 196, 6, 3, entry.thumb.width - 12, entry.thumb.height - 6);
+    }
+  }
+
+  private renderCustomizationPreview(): void {
+    if (!this.customPreviewCanvas) return;
+    const ctx = this.customPreviewCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const activeProfile = this.getActiveCustomProfile();
+    const isP1 = this.customTargetPlayer === 'p1';
+    const w = this.customPreviewCanvas.width;
+    const h = this.customPreviewCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle ground horizon & scrapyard grid ticks
+    const groundY = Math.round(h * 0.82);
+    ctx.fillStyle = '#3d3026';
+    ctx.fillRect(0, groundY, w, 2);
+    ctx.fillStyle = 'rgba(255, 224, 170, 0.08)';
+    for (let gx = 24; gx < w; gx += 44) {
+      ctx.fillRect(gx, groundY + 4, 20, 2);
+    }
+
+    const sources = this.getTankSpriteSources();
+    const spec = TANK_MODEL_SPECS[activeProfile.tankModel];
+
+    // 1. Render customized tank hull into 512x256 scratch
+    const hullCanvas = document.createElement('canvas');
+    hullCanvas.width = 512;
+    hullCanvas.height = 256;
+    const hctx = hullCanvas.getContext('2d');
+    if (hctx) {
+      renderCustomizedTankCanvas(hctx, activeProfile, sources);
+      applyTurretRimLighting(hctx, activeProfile.tankModel);
+    }
+
+    const scale = 0.44;
+    const tankCenterX = Math.round(w * 0.34);
+    const drawW = 512 * scale;
+    const drawH = 256 * scale;
+    const drawX = tankCenterX - drawW * 0.5;
+    const drawY = groundY - drawH * spec.hullOriginY;
+
+    // Ground contact shadow
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+    ctx.beginPath();
+    ctx.ellipse(tankCenterX, groundY + 1, 76, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Gun barrel behind turret
+    const pivotX = drawX + spec.turretPivotX * scale;
+    const pivotY = drawY + spec.turretPivotY * scale;
+    const barrelAngle = -0.34;
+    if (sources.barrel) {
+      ctx.save();
+      ctx.translate(pivotX, pivotY);
+      ctx.rotate(barrelAngle);
+      const bScale = 0.34;
+      const bw = (sources.barrel.width || 256) * bScale;
+      const bh = (sources.barrel.height || 64) * bScale;
+      ctx.drawImage(sources.barrel, -28 * bScale, -bh * 0.5, bw, bh);
+      ctx.restore();
+    }
+
+    // Tank hull
+    ctx.drawImage(hullCanvas, drawX, drawY, drawW, drawH);
+
+    // 2. Render customized Explosive shell preview flying to the right with glow & trail
+    const shellX = Math.round(w * 0.74);
+    const shellY = Math.round(h * 0.42);
+    const shellHex = activeProfile.shellColor;
+
+    // Soft colored radial glow behind shell
+    ctx.save();
+    const glow = ctx.createRadialGradient(shellX, shellY, 4, shellX, shellY, 54);
+    glow.addColorStop(0, `${shellHex}aa`);
+    glow.addColorStop(0.5, `${shellHex}38`);
+    glow.addColorStop(1, `${shellHex}00`);
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(shellX, shellY, 54, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Trail embers behind shell
+    for (let i = 1; i <= 5; i++) {
+      const tx = shellX - i * 16;
+      const ty = shellY + i * 2.5;
+      const r = Math.max(2, 6.5 - i * 0.9);
+      ctx.globalAlpha = 0.75 - i * 0.12;
+      ctx.fillStyle = shellHex;
+      ctx.beginPath();
+      ctx.arc(tx, ty, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    if (sources.shellHe) {
+      const sCanvas = document.createElement('canvas');
+      sCanvas.width = sources.shellHe.width || 256;
+      sCanvas.height = sources.shellHe.height || 128;
+      const sctx = sCanvas.getContext('2d');
+      if (sctx) {
+        renderCustomizedShellCanvas(sctx, sources.shellHe, shellHex);
+        const sw = 72;
+        const sh = sw * (sCanvas.height / sCanvas.width);
+        ctx.translate(shellX, shellY);
+        ctx.rotate(-0.14);
+        ctx.drawImage(sCanvas, -sw * 0.5, -sh * 0.5, sw, sh);
+      }
+    }
+    ctx.restore();
+
+    // Subtle label badges inside preview
+    ctx.save();
+    ctx.font = '700 10.5px ChakraPetch, sans-serif';
+    ctx.fillStyle = isP1 ? '#8fc2f5' : '#ff9d8f';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${isP1 ? 'P1' : 'P2'} CHASSIS: ${spec.name}`, 12, 18);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = shellHex;
+    ctx.fillText(`${isP1 ? 'P1' : 'P2'} HE SHELL`, w - 12, 18);
+    ctx.restore();
   }
 
   public setMode(mode: GameMode): void {
@@ -954,6 +1494,8 @@ export class GameHud {
   public setNightMode(nightMode: boolean): void {
     this.selectedNightMode = nightMode;
     this.refreshNightButtons();
+    this.refreshWeaponCards(false);
+    this.syncControlsHintText();
   }
 
   private refreshNightButtons(): void {
@@ -1016,11 +1558,14 @@ export class GameHud {
   }
 
   private refreshWeaponCards(locked: boolean): void {
+    this.weaponBarEl?.classList.toggle('has-five', this.selectedNightMode);
     for (const wId of WEAPON_ORDER) {
       const card = this.weaponCards[wId];
       const spec = WEAPONS[wId];
       const active = wId === this.selectedWeapon;
+      const hidden = wId === 'flare' && !this.selectedNightMode;
 
+      card.btn.classList.toggle('hud-hidden', hidden);
       card.btn.classList.toggle('active', active);
       card.btn.classList.toggle('locked', locked && !active);
       card.btn.style.borderColor = active ? spec.colorHex : '#5c4a3c';
@@ -1180,6 +1725,20 @@ export class GameHud {
     }
   }
 
+  private syncControlsHintText(): void {
+    const shellRange = this.selectedNightMode ? '1-5' : '1-4';
+    if (this.controlsHintEl) {
+      this.controlsHintEl.textContent = `A/D Move  •  W/S Aim  •  ${shellRange} Shell  •  Hold SPACE to Fire`;
+    }
+    if (this.titleControlsLineEl) {
+      if (this.isTouchLayout) {
+        this.titleControlsLineEl.textContent = 'LEFT: DRIVE   •   RIGHT: AIM   •   CENTER: SHELL & HOLD FIRE';
+      } else {
+        this.titleControlsLineEl.textContent = `A/D MOVE   •   W/S AIM   •   ${shellRange} SHELL   •   HOLD SPACE FIRE`;
+      }
+    }
+  }
+
   public layout(viewW: number, viewH: number): void {
     const coarsePointer =
       typeof window !== 'undefined' &&
@@ -1189,12 +1748,11 @@ export class GameHud {
     this.isTouchLayout = this.seenTouchPointer || coarsePointer || mobileViewport;
     this.root.classList.toggle('is-touch', this.isTouchLayout);
 
+    this.syncControlsHintText();
     if (this.isTouchLayout) {
-      this.titleControlsLineEl.textContent = 'LEFT: DRIVE   •   RIGHT: AIM   •   CENTER: SHELL & HOLD FIRE';
       this.flightPromptEl.textContent = 'TAP SCREEN TO SPLIT SHELL!';
       this.handoffHintEl.textContent = 'TAP READY TO BEGIN TURN';
     } else {
-      this.titleControlsLineEl.textContent = 'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE';
       this.flightPromptEl.textContent = 'PRESS SPACE OR CLICK TO SPLIT SHELL!';
       this.handoffHintEl.textContent = 'PRESS SPACE OR ENTER TO BEGIN TURN';
     }
@@ -1245,7 +1803,12 @@ export class GameHud {
       this.syncPlateTitles();
     }
 
-    const showTitle = screen === 'title';
+    if (screen !== 'title' && this.customMenuOpen) {
+      this.customMenuOpen = false;
+    }
+
+    const showTitle = screen === 'title' && !this.customMenuOpen;
+    const showCustom = screen === 'title' && this.customMenuOpen;
     const showGo = screen === 'gameover';
     const showPlay = screen !== 'title';
     const showPaused = screen === 'playing' && paused;
@@ -1257,14 +1820,29 @@ export class GameHud {
       this.releaseAllHeldInputs();
     }
 
-    this.titleBackdrop.classList.toggle('hud-hidden', !showTitle);
-    this.goBackdrop.classList.toggle('hud-hidden', !showGo);
-    this.handoffBackdrop.classList.toggle('hud-hidden', !showHandoff);
-    this.pauseBackdrop.classList.toggle('hud-hidden', !showPaused);
-    this.topBar.classList.toggle('hud-hidden', !showPlay);
-    this.pauseBtn.classList.toggle('hud-hidden', screen !== 'playing');
-    this.bottomBar.classList.toggle('hud-hidden', !showControlBar);
-    this.flightPromptEl.classList.toggle('hud-hidden', !showFlightPrompt);
+    const visMask =
+      (showTitle ? 1 : 0) |
+      (showCustom ? 2 : 0) |
+      (showGo ? 4 : 0) |
+      (showHandoff ? 8 : 0) |
+      (showPaused ? 16 : 0) |
+      (showPlay ? 32 : 0) |
+      (screen === 'playing' ? 64 : 0) |
+      (showControlBar ? 128 : 0) |
+      (showFlightPrompt ? 256 : 0);
+
+    if (this.lastVisibilityMask !== visMask) {
+      this.lastVisibilityMask = visMask;
+      this.titleBackdrop.classList.toggle('hud-hidden', !showTitle);
+      this.customBackdrop.classList.toggle('hud-hidden', !showCustom);
+      this.goBackdrop.classList.toggle('hud-hidden', !showGo);
+      this.handoffBackdrop.classList.toggle('hud-hidden', !showHandoff);
+      this.pauseBackdrop.classList.toggle('hud-hidden', !showPaused);
+      this.topBar.classList.toggle('hud-hidden', !showPlay);
+      this.pauseBtn.classList.toggle('hud-hidden', screen !== 'playing');
+      this.bottomBar.classList.toggle('hud-hidden', !showControlBar);
+      this.flightPromptEl.classList.toggle('hud-hidden', !showFlightPrompt);
+    }
 
     if (this.lastPeekVisible !== peekState.visible) {
       this.lastPeekVisible = peekState.visible;
@@ -1301,13 +1879,17 @@ export class GameHud {
         this.handoffCardEl.classList.toggle('handoff-p1', activePlayer === 'player');
         this.handoffCardEl.classList.toggle('handoff-p2', activePlayer === 'enemy');
       }
-      const isP1 = activePlayer === 'player';
-      this.handoffTurnSubEl.textContent = `PASS & PLAY  •  TURN ${turnNumber}`;
-      this.handoffHeadingEl.textContent = isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN";
-      this.handoffHeadingEl.style.color = isP1 ? '#8fc2f5' : '#ff9685';
-      this.handoffDescEl.textContent = isP1
-        ? 'Pass controls to Player 1 (Blue Tank)  •  Timer paused'
-        : 'Pass controls to Player 2 (Red Tank)  •  Timer paused';
+      const handoffKey = `${activePlayer}:${turnNumber}`;
+      if (this.lastHandoffKey !== handoffKey) {
+        this.lastHandoffKey = handoffKey;
+        const isP1 = activePlayer === 'player';
+        this.handoffTurnSubEl.textContent = `PASS & PLAY  •  TURN ${turnNumber}`;
+        this.handoffHeadingEl.textContent = isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN";
+        this.handoffHeadingEl.style.color = isP1 ? '#8fc2f5' : '#ff9685';
+        this.handoffDescEl.textContent = isP1
+          ? 'Pass controls to Player 1 (Blue Tank)  •  Timer paused'
+          : 'Pass controls to Player 2 (Red Tank)  •  Timer paused';
+      }
     }
 
     if (showPlay) {
@@ -1317,8 +1899,16 @@ export class GameHud {
         this.lastPlayerHpStr = pHpStr;
         this.playerHpTextEl.textContent = pHpStr;
       }
-      this.playerHpFillEl.style.width = `${(pHpRatio * 100).toFixed(1)}%`;
-      this.playerHpFillEl.classList.toggle('low', pHpRatio <= 0.35);
+      const pHpWidth = `${(pHpRatio * 100).toFixed(1)}%`;
+      if (this.lastPlayerHpWidth !== pHpWidth) {
+        this.lastPlayerHpWidth = pHpWidth;
+        this.playerHpFillEl.style.width = pHpWidth;
+      }
+      const pLow = pHpRatio <= 0.35;
+      if (this.lastPlayerHpLow !== pLow) {
+        this.lastPlayerHpLow = pLow;
+        this.playerHpFillEl.classList.toggle('low', pLow);
+      }
 
       const eHpRatio = Phaser.Math.Clamp(enemy.hp / enemy.maxHp, 0, 1);
       const eHpStr = `${Math.ceil(enemy.hp)} / ${enemy.maxHp}`;
@@ -1326,34 +1916,42 @@ export class GameHud {
         this.lastEnemyHpStr = eHpStr;
         this.enemyHpTextEl.textContent = eHpStr;
       }
-      this.enemyHpFillEl.style.width = `${(eHpRatio * 100).toFixed(1)}%`;
+      const eHpWidth = `${(eHpRatio * 100).toFixed(1)}%`;
+      if (this.lastEnemyHpWidth !== eHpWidth) {
+        this.lastEnemyHpWidth = eHpWidth;
+        this.enemyHpFillEl.style.width = eHpWidth;
+      }
     }
 
     if (showGo) {
-      const battleTimeTag = stats.nightMode ? '   •   Night Battle' : '';
-      if (stats.mode === '2p') {
-        const p1Won = stats.winner === 'player';
-        this.goTitleEl.textContent = p1Won ? 'PLAYER 1 VICTORY' : 'PLAYER 2 VICTORY';
-        this.goTitleEl.style.color = '#f2d084';
-        this.goSubtitleEl.textContent = p1Won
-          ? 'PLAYER 2 TANK SHATTERED INTO SCRAP'
-          : 'PLAYER 1 TANK SHATTERED INTO SCRAP';
-        this.goSubtitleEl.style.color = p1Won ? '#8fc2f5' : '#ff9685';
-        this.goStatsEl.textContent =
-          `Mode: 2P Local${battleTimeTag}   •   Turns: ${stats.turns}\n` +
-          `P1: ${stats.playerShots} Shots, ${Math.round(stats.playerDamageDealt)} Dmg   •   P2: ${stats.p2Shots} Shots, ${Math.round(stats.p2DamageDealt)} Dmg`;
-      } else {
-        const won = stats.winner === 'player';
-        const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
-        this.goTitleEl.textContent = won ? 'VICTORY' : 'DEFEAT';
-        this.goTitleEl.style.color = won ? '#f2d084' : '#e46958';
-        this.goSubtitleEl.textContent = won
-          ? `AI (${diffLabel}) SHATTERED INTO SCRAP`
-          : `DEFEATED BY ${diffLabel} AI`;
-        this.goSubtitleEl.style.color = '#d4c8b8';
-        this.goStatsEl.textContent =
-          `Difficulty: ${diffLabel}${battleTimeTag}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
-          `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`;
+      const goKey = `${stats.mode}:${stats.nightMode}:${stats.winner}:${stats.turns}:${stats.playerShots}:${Math.round(stats.playerDamageDealt)}:${stats.p2Shots}:${Math.round(stats.p2DamageDealt)}:${stats.difficulty}`;
+      if (this.lastGoKey !== goKey) {
+        this.lastGoKey = goKey;
+        const battleTimeTag = stats.nightMode ? '   •   Night Battle' : '';
+        if (stats.mode === '2p') {
+          const p1Won = stats.winner === 'player';
+          this.goTitleEl.textContent = p1Won ? 'PLAYER 1 VICTORY' : 'PLAYER 2 VICTORY';
+          this.goTitleEl.style.color = '#f2d084';
+          this.goSubtitleEl.textContent = p1Won
+            ? 'PLAYER 2 TANK SHATTERED INTO SCRAP'
+            : 'PLAYER 1 TANK SHATTERED INTO SCRAP';
+          this.goSubtitleEl.style.color = p1Won ? '#8fc2f5' : '#ff9685';
+          this.goStatsEl.textContent =
+            `Mode: 2P Local${battleTimeTag}   •   Turns: ${stats.turns}\n` +
+            `P1: ${stats.playerShots} Shots, ${Math.round(stats.playerDamageDealt)} Dmg   •   P2: ${stats.p2Shots} Shots, ${Math.round(stats.p2DamageDealt)} Dmg`;
+        } else {
+          const won = stats.winner === 'player';
+          const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
+          this.goTitleEl.textContent = won ? 'VICTORY' : 'DEFEAT';
+          this.goTitleEl.style.color = won ? '#f2d084' : '#e46958';
+          this.goSubtitleEl.textContent = won
+            ? `AI (${diffLabel}) SHATTERED INTO SCRAP`
+            : `DEFEATED BY ${diffLabel} AI`;
+          this.goSubtitleEl.style.color = '#d4c8b8';
+          this.goStatsEl.textContent =
+            `Difficulty: ${diffLabel}${battleTimeTag}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
+            `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`;
+        }
       }
       return;
     }
@@ -1421,15 +2019,19 @@ export class GameHud {
       this.turnSubEl.textContent = turnSubStr;
     }
 
+    let nextTimerColor: string;
+    let nextTimerWidth: string;
+    let nextTimerBgColor: string | null = null;
+
     if (phase === 'turn_handoff') {
       const timerStr = `READY ${Math.ceil(turnTimeLeft)}s`;
       if (this.lastTimerStr !== timerStr) {
         this.lastTimerStr = timerStr;
         this.turnTimerEl.textContent = timerStr;
       }
-      this.turnTimerEl.style.color = '#f6d478';
-      this.turnTimerFillEl.style.width = '100%';
-      this.turnTimerFillEl.style.backgroundColor = activePlayer === 'player' ? '#5b9fe3' : '#e46b56';
+      nextTimerColor = '#f6d478';
+      nextTimerWidth = '100%';
+      nextTimerBgColor = activePlayer === 'player' ? '#5b9fe3' : '#e46b56';
     } else if (phase === 'player_aim') {
       const timeRatio = Phaser.Math.Clamp(turnTimeLeft / Math.max(1, turnTimeMax), 0, 1);
       const timeStr = turnTimeLeft < 10 ? `${turnTimeLeft.toFixed(1)}s` : `${Math.ceil(turnTimeLeft)}s`;
@@ -1441,16 +2043,30 @@ export class GameHud {
         this.lastTimerStr = timerLabel;
         this.turnTimerEl.textContent = timerLabel;
       }
-      this.turnTimerEl.style.color = urgent ? '#ff644e' : warn ? '#ffae42' : '#f6d478';
-      this.turnTimerFillEl.style.width = `${(timeRatio * 100).toFixed(1)}%`;
-      this.turnTimerFillEl.style.backgroundColor = urgent ? '#e35442' : warn ? '#e59c38' : normalBarColor;
+      nextTimerColor = urgent ? '#ff644e' : warn ? '#ffae42' : '#f6d478';
+      // Quantize to 0.5% steps so the bar animates smoothly without triggering layout 60x/sec
+      nextTimerWidth = `${(Math.round(timeRatio * 200) * 0.5).toFixed(1)}%`;
+      nextTimerBgColor = urgent ? '#e35442' : warn ? '#e59c38' : normalBarColor;
     } else {
       if (this.lastTimerStr !== '--') {
         this.lastTimerStr = '--';
         this.turnTimerEl.textContent = '--';
       }
-      this.turnTimerEl.style.color = '#8d7f72';
-      this.turnTimerFillEl.style.width = '0%';
+      nextTimerColor = '#8d7f72';
+      nextTimerWidth = '0%';
+    }
+
+    if (this.lastTimerColor !== nextTimerColor) {
+      this.lastTimerColor = nextTimerColor;
+      this.turnTimerEl.style.color = nextTimerColor;
+    }
+    if (this.lastTimerWidth !== nextTimerWidth) {
+      this.lastTimerWidth = nextTimerWidth;
+      this.turnTimerFillEl.style.width = nextTimerWidth;
+    }
+    if (nextTimerBgColor !== null && this.lastTimerBgColor !== nextTimerBgColor) {
+      this.lastTimerBgColor = nextTimerBgColor;
+      this.turnTimerFillEl.style.backgroundColor = nextTimerBgColor;
     }
 
     if (phase === 'player_aim') {
@@ -1473,14 +2089,27 @@ export class GameHud {
       }
 
       const barColor = pwr < 0.5 ? '#e0a836' : pwr < 0.85 ? '#e8732c' : '#e03c2b';
-      this.powerFillEl.style.backgroundColor = barColor;
-      this.powerFillEl.style.width = `${(pwr * 100).toFixed(1)}%`;
+      if (this.lastPowerBarColor !== barColor) {
+        this.lastPowerBarColor = barColor;
+        this.powerFillEl.style.backgroundColor = barColor;
+      }
+      const barWidth = `${(pwr * 100).toFixed(1)}%`;
+      if (this.lastPowerBarWidth !== barWidth) {
+        this.lastPowerBarWidth = barWidth;
+        this.powerFillEl.style.width = barWidth;
+      }
 
-      if (this.lastShotPower !== null) {
-        this.powerLastMarkerEl.classList.remove('hud-hidden');
-        this.powerLastMarkerEl.style.left = `${(this.lastShotPower * 100).toFixed(1)}%`;
-      } else {
-        this.powerLastMarkerEl.classList.add('hud-hidden');
+      const showMarker = this.lastShotPower !== null;
+      if (this.lastShotMarkerVisible !== showMarker) {
+        this.lastShotMarkerVisible = showMarker;
+        this.powerLastMarkerEl.classList.toggle('hud-hidden', !showMarker);
+      }
+      if (showMarker) {
+        const markerLeft = `${(this.lastShotPower! * 100).toFixed(1)}%`;
+        if (this.lastShotMarkerLeft !== markerLeft) {
+          this.lastShotMarkerLeft = markerLeft;
+          this.powerLastMarkerEl.style.left = markerLeft;
+        }
       }
 
       if (this.lastFireCharging !== isCharging) {
