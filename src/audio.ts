@@ -1,10 +1,13 @@
 import Phaser from 'phaser';
 import { ProceduralAmbientBgm } from './bgm';
+import { DefeatMarchPlayer, DefeatMarchState } from './defeatMarch';
+import { MenuMarchBgmPlayer, MenuMarchState } from './menuMarchBgm';
 import { AcidRainAudioState } from './types';
+import { VictoryFanfarePlayer, VictoryFanfareState } from './victoryFanfare';
 
-const BGM_PREVIOUS_FULL_VOLUME = 0.34;
-const BGM_DEFAULT_VOLUME_SCALE = 0.5;
-const SFX_DEFAULT_VOLUME_SCALE = 1.0;
+const BGM_FULL_VOLUME = 0.34;
+const BGM_DEFAULT_VOLUME_SCALE = 0.8;
+const SFX_DEFAULT_VOLUME_SCALE = 0.5;
 const ENGINE_BASE_VOLUME = 0.32;
 
 const ACID_RAIN_PREVIOUS_VOL = 0.34;
@@ -30,7 +33,11 @@ export class AudioController {
   private sfxVolumeScale = SFX_DEFAULT_VOLUME_SCALE;
   private unlocked = false;
 
+  private bgmScreenMode: 'menu' | 'battle' = 'menu';
   private proceduralBgm = new ProceduralAmbientBgm();
+  private menuMarchBgm = new MenuMarchBgmPlayer();
+  private victoryFanfare = new VictoryFanfarePlayer();
+  private defeatMarch = new DefeatMarchPlayer();
   private ambience?: ControllableSound;
   private engineSound?: ControllableSound;
   private acidRainLoop?: ControllableSound;
@@ -249,8 +256,8 @@ export class AudioController {
   }
 
   public getEffectiveBgmVolume(): number {
-    if (this.muted || this.bgmMuted) return 0;
-    return Number((BGM_PREVIOUS_FULL_VOLUME * this.bgmVolumeScale).toFixed(4));
+    if (this.muted || this.bgmMuted || this.bgmVolumeScale <= 0) return 0;
+    return Number((BGM_FULL_VOLUME * this.bgmVolumeScale).toFixed(4));
   }
 
   public getSfxVolume(): number {
@@ -303,12 +310,172 @@ export class AudioController {
     return false;
   }
 
+  private isGameOverJingleActive(): boolean {
+    return this.victoryFanfare.isActive() || this.defeatMarch.isActive();
+  }
+
+  public setBgmScreenMode(mode: 'menu' | 'battle'): void {
+    if (this.bgmScreenMode === mode) {
+      this.syncAmbienceState();
+      return;
+    }
+    this.bgmScreenMode = mode;
+    if (mode === 'battle') {
+      this.menuMarchBgm.stop();
+      if (this.unlocked && !this.isGameOverJingleActive() && !this.proceduralBgm.isRunning()) {
+        const vol = this.getEffectiveBgmVolume();
+        const started = this.startProceduralBgm(vol);
+        if (!started && this.ambience && !this.ambience.isPlaying && !this.muted) {
+          this.ambience.play({ loop: true, volume: vol });
+        }
+      }
+    } else if (this.unlocked && !this.isGameOverJingleActive()) {
+      this.startMenuMarchBgm(this.getEffectiveMenuMarchVolume());
+    }
+    this.syncAmbienceState();
+  }
+
+  public getEffectiveMenuMarchVolume(): number {
+    return this.getEffectiveBgmVolume();
+  }
+
+  public getMenuMarchState(): MenuMarchState {
+    return this.menuMarchBgm.getState();
+  }
+
+  private startMenuMarchBgm(targetVol: number): boolean {
+    try {
+      const mgr = this.scene.sound as Phaser.Sound.WebAudioSoundManager;
+      const ctx = mgr && 'context' in mgr ? mgr.context : undefined;
+      const destination = (mgr && 'destination' in mgr ? mgr.destination : undefined) ?? ctx?.destination;
+      if (
+        ctx &&
+        destination &&
+        typeof ctx.createGain === 'function' &&
+        typeof ctx.createOscillator === 'function' &&
+        typeof ctx.createBiquadFilter === 'function'
+      ) {
+        if (ctx.state === 'suspended') {
+          void ctx.resume();
+        }
+        return this.menuMarchBgm.start(ctx, destination, targetVol);
+      }
+    } catch {
+      // Ignore if WebAudio menu march cannot start
+    }
+    return false;
+  }
+
+  public getEffectiveVictoryFanfareVolume(): number {
+    return this.getEffectiveBgmVolume();
+  }
+
+  public getEffectiveDefeatMarchVolume(): number {
+    return this.getEffectiveBgmVolume();
+  }
+
+  public playVictoryFanfare(): void {
+    this.menuMarchBgm.stop();
+    this.defeatMarch.stop(true);
+    const targetVol = this.getEffectiveVictoryFanfareVolume();
+    try {
+      const mgr = this.scene.sound as Phaser.Sound.WebAudioSoundManager;
+      const ctx = mgr && 'context' in mgr ? mgr.context : undefined;
+      const destination = (mgr && 'destination' in mgr ? mgr.destination : undefined) ?? ctx?.destination;
+      if (
+        ctx &&
+        destination &&
+        typeof ctx.createGain === 'function' &&
+        typeof ctx.createOscillator === 'function' &&
+        typeof ctx.createBiquadFilter === 'function'
+      ) {
+        if (ctx.state === 'suspended') {
+          void ctx.resume();
+        }
+        const started = this.victoryFanfare.start(ctx, destination, targetVol);
+        if (started) {
+          this.syncAmbienceState();
+          return;
+        }
+      }
+    } catch {
+      // Fall back to static victory WAV if Web Audio fanfare cannot start
+    }
+    this.playSfx('victory', 0.8);
+  }
+
+  public playDefeatMarch(): void {
+    this.menuMarchBgm.stop();
+    this.victoryFanfare.stop(true);
+    const targetVol = this.getEffectiveDefeatMarchVolume();
+    try {
+      const mgr = this.scene.sound as Phaser.Sound.WebAudioSoundManager;
+      const ctx = mgr && 'context' in mgr ? mgr.context : undefined;
+      const destination = (mgr && 'destination' in mgr ? mgr.destination : undefined) ?? ctx?.destination;
+      if (
+        ctx &&
+        destination &&
+        typeof ctx.createGain === 'function' &&
+        typeof ctx.createOscillator === 'function' &&
+        typeof ctx.createBiquadFilter === 'function'
+      ) {
+        if (ctx.state === 'suspended') {
+          void ctx.resume();
+        }
+        const started = this.defeatMarch.start(ctx, destination, targetVol);
+        if (started) {
+          this.syncAmbienceState();
+          return;
+        }
+      }
+    } catch {
+      // Fall back to static defeat WAV if Web Audio defeat march cannot start
+    }
+    this.playSfx('defeat', 0.8);
+  }
+
+  public stopVictoryFanfare(): void {
+    const hadAny = this.victoryFanfare.isActive() || this.defeatMarch.isActive();
+    if (!hadAny) return;
+    this.victoryFanfare.stop();
+    this.defeatMarch.stop();
+    this.syncAmbienceState();
+  }
+
+  public getVictoryFanfareState(): VictoryFanfareState {
+    return this.victoryFanfare.getState();
+  }
+
+  public getDefeatMarchState(): DefeatMarchState {
+    return this.defeatMarch.getState();
+  }
+
   private syncAmbienceState(): void {
-    const targetVol = this.getEffectiveBgmVolume();
-    this.proceduralBgm.setVolume(targetVol);
+    const endJingleActive = this.isGameOverJingleActive();
+    const inMenu = this.bgmScreenMode === 'menu';
+    const battleVol = endJingleActive || inMenu ? 0 : this.getEffectiveBgmVolume();
+    const menuVol = endJingleActive || !inMenu ? 0 : this.getEffectiveMenuMarchVolume();
+
+    this.proceduralBgm.setVolume(battleVol);
+
+    if (inMenu && !endJingleActive) {
+      if (this.unlocked && !this.menuMarchBgm.isActive()) {
+        this.startMenuMarchBgm(menuVol);
+      }
+      this.menuMarchBgm.setVolume(menuVol);
+    } else if (this.menuMarchBgm.isActive()) {
+      this.menuMarchBgm.stop();
+    }
+
+    if (this.victoryFanfare.isActive()) {
+      this.victoryFanfare.setVolume(this.getEffectiveVictoryFanfareVolume());
+    }
+    if (this.defeatMarch.isActive()) {
+      this.defeatMarch.setVolume(this.getEffectiveDefeatMarchVolume());
+    }
     if (!this.ambience) return;
-    this.applySoundVolume(this.ambience, targetVol);
-    this.applySoundMute(this.ambience, this.bgmMuted || this.muted || this.bgmVolumeScale <= 0);
+    this.applySoundVolume(this.ambience, battleVol);
+    this.applySoundMute(this.ambience, endJingleActive || inMenu || this.bgmMuted || this.muted || this.bgmVolumeScale <= 0);
   }
 
   private ensureAcidRainLoopPlaying(): void {
@@ -354,6 +521,9 @@ export class AudioController {
     const clampedDt = Math.max(0, Math.min(dt, 0.1));
     this.acidElapsedMs += clampedDt * 1000;
     this.proceduralBgm.update(clampedDt);
+    this.menuMarchBgm.update(clampedDt);
+    this.victoryFanfare.update(clampedDt);
+    this.defeatMarch.update(clampedDt);
 
     const wantPlaying = this.acidRainActive && !this.muted && this.unlocked;
     this.acidRainTargetVolume = wantPlaying ? ACID_RAIN_LOOP_TARGET_VOL : 0;
@@ -446,7 +616,11 @@ export class AudioController {
   }
 
   public unlockAndStartAmbience(): void {
-    const vol = this.getEffectiveBgmVolume();
+    const inMenu = this.bgmScreenMode === 'menu';
+    const endJingleActive = this.isGameOverJingleActive();
+    const battleVol = inMenu || endJingleActive ? 0 : this.getEffectiveBgmVolume();
+    const menuVol = !inMenu || endJingleActive ? 0 : this.getEffectiveMenuMarchVolume();
+
     if (this.unlocked) {
       try {
         const mgr = this.scene.sound as Phaser.Sound.WebAudioSoundManager;
@@ -456,11 +630,15 @@ export class AudioController {
       } catch {
         // Fallback if WebAudio manager unavailable
       }
-      if (!this.proceduralBgm.isRunning()) {
-        const started = this.startProceduralBgm(vol);
+      if (inMenu) {
+        if (!endJingleActive && !this.menuMarchBgm.isActive()) {
+          this.startMenuMarchBgm(menuVol);
+        }
+      } else if (!this.proceduralBgm.isRunning()) {
+        const started = this.startProceduralBgm(battleVol);
         if (!started && this.ambience) {
           if (!this.ambience.isPlaying && !this.muted) {
-            this.ambience.play({ loop: true, volume: vol });
+            this.ambience.play({ loop: true, volume: battleVol });
           }
         }
       }
@@ -482,13 +660,17 @@ export class AudioController {
       // Fallback if WebAudio manager unavailable
     }
 
-    const proceduralStarted = this.startProceduralBgm(vol);
-    if (!proceduralStarted && this.scene.cache.audio.exists('ambience')) {
-      if (!this.ambience) {
-        this.ambience = this.scene.sound.add('ambience', { loop: true, volume: vol }) as ControllableSound;
-      }
-      if (!this.ambience.isPlaying) {
-        this.ambience.play({ loop: true, volume: vol });
+    if (inMenu && !endJingleActive) {
+      this.startMenuMarchBgm(menuVol);
+    } else {
+      const proceduralStarted = this.startProceduralBgm(battleVol);
+      if (!proceduralStarted && this.scene.cache.audio.exists('ambience')) {
+        if (!this.ambience) {
+          this.ambience = this.scene.sound.add('ambience', { loop: true, volume: battleVol }) as ControllableSound;
+        }
+        if (!this.ambience.isPlaying) {
+          this.ambience.play({ loop: true, volume: battleVol });
+        }
       }
     }
     this.syncAmbienceState();
@@ -604,6 +786,9 @@ export class AudioController {
   }
 
   public destroy(): void {
+    this.victoryFanfare.destroy();
+    this.defeatMarch.destroy();
+    this.menuMarchBgm.destroy();
     this.proceduralBgm.destroy();
     this.disposeCannonReverbBus();
     this.stopEngine();

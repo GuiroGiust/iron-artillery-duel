@@ -132,8 +132,8 @@ export class ProceduralAmbientBgm {
       bedLfoGain.connect(bedFilter.frequency);
 
       const bedGain = ctx.createGain();
-      // Keep the continuous bed whisper-quiet so silence & SFX dominate
-      bedGain.gain.setValueAtTime(0.11, now);
+      // Balanced airy room-tone bed normalized to the unified BGM volume scale
+      bedGain.gain.setValueAtTime(0.16, now);
 
       bedSource.connect(bedFilter);
       bedFilter.connect(bedGain);

@@ -1,12 +1,12 @@
 export type ScreenState = 'title' | 'playing' | 'gameover';
 
-export type GameMode = '1p' | '2p';
+export type GameMode = '1p' | 'campaign' | '2p';
 
 export type AiDifficulty = 'recruit' | 'veteran' | 'ace';
 
 export type ShellType = 'he' | 'scatter' | 'ap' | 'acid' | 'flare';
 
-export type MapVariantId = 'scrap_canyon' | 'twin_gantries' | 'armored_citadel' | 'sunken_depot';
+export type MapVariantId = 'scrap_canyon' | 'twin_gantries' | 'armored_citadel' | 'sunken_depot' | 'campaign_m1';
 
 export type TankModelId = 'vanguard' | 'ironclad' | 'bastion' | 'viper';
 
@@ -235,9 +235,48 @@ export interface AcidRainAudioState {
   lastSizzleKind: 'none' | 'metal' | 'tank' | 'damage';
 }
 
+export interface CampaignHudState {
+  active: boolean;
+  missionId: number;
+  missionTitle: string;
+  objectiveText: string;
+  territoryEntered: boolean;
+  objectiveReached: boolean;
+  enemiesAlive: number;
+  enemiesTotal: number;
+  noTurnTimer: boolean;
+  noAcidRain: boolean;
+}
+
+export interface CampaignEnemyDebug {
+  name: string;
+  x: number;
+  y: number;
+  hp: number;
+  alive: boolean;
+  canSeePlayer: boolean;
+  skipReason: string;
+}
+
+export interface CampaignDebugState {
+  missionId: number;
+  missionTitle: string;
+  worldWidth: number;
+  territoryX: number;
+  territoryEntered: boolean;
+  objectiveX: number;
+  objectiveReached: boolean;
+  noTurnTimer: boolean;
+  noAcidRain: boolean;
+  enemiesAlive: number;
+  enemiesTotal: number;
+  enemies: CampaignEnemyDebug[];
+}
+
 export interface GameDebugState {
   screen: ScreenState;
   gameMode: GameMode;
+  campaign?: CampaignDebugState | null;
   nightMode: boolean;
   lighting: NightLightingDebugState;
   activePlayer: 'player' | 'enemy';
@@ -250,6 +289,27 @@ export interface GameDebugState {
   bgmEffectiveVolume: number;
   sfxVolume: number;
   acidRainAudio: AcidRainAudioState;
+  victoryFanfare?: {
+    active: boolean;
+    phase: 'idle' | 'intro' | 'loop';
+    loopCount: number;
+    volume: number;
+    trumpetActive?: boolean;
+    trumpetNotesTriggered?: number;
+    trumpetVolumeScale?: number;
+  };
+  defeatMarch?: {
+    active: boolean;
+    phase?: 'idle' | 'call' | 'silence';
+    loopCount: number;
+    volume: number;
+    trumpetActive?: boolean;
+    trumpetNotesTriggered?: number;
+  };
+  menuMarchBgm?: {
+    active: boolean;
+    volume: number;
+  };
   difficulty: AiDifficulty;
   customization: TankCustomization;
   mapVariant: MapVariantId;

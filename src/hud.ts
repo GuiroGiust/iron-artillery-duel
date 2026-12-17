@@ -15,6 +15,7 @@ import {
 } from './customization';
 import {
   AiDifficulty,
+  CampaignHudState,
   GameMode,
   MatchStats,
   PlayerTankCustomization,
@@ -93,6 +94,39 @@ const SVG_ARROW_UP =
   '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5.5 15.5L12 8.5L18.5 15.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const SVG_ARROW_DOWN =
   '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5.5 8.5L12 15.5L18.5 8.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const SVG_FULLSCREEN_ENTER =
+  '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const SVG_FULLSCREEN_EXIT =
+  '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+type VendorDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  mozFullScreenElement?: Element | null;
+  msFullscreenElement?: Element | null;
+  webkitFullscreenEnabled?: boolean;
+  mozFullScreenEnabled?: boolean;
+  msFullscreenEnabled?: boolean;
+  webkitExitFullscreen?: () => Promise<void> | void;
+  mozCancelFullScreen?: () => Promise<void> | void;
+  msExitFullscreen?: () => Promise<void> | void;
+};
+
+type VendorElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+  mozRequestFullScreen?: () => Promise<void> | void;
+  msRequestFullscreen?: () => Promise<void> | void;
+};
+
+function getFullscreenElement(): Element | null {
+  const doc = document as VendorDocument;
+  return (
+    doc.fullscreenElement ??
+    doc.webkitFullscreenElement ??
+    doc.mozFullScreenElement ??
+    doc.msFullscreenElement ??
+    null
+  );
+}
 
 export class GameHud {
   private scene: Phaser.Scene;
@@ -123,10 +157,19 @@ export class GameHud {
 
   private weatherBadgeEl!: HTMLElement;
   private weatherRoundsEl!: HTMLElement;
+  private objectiveBarEl!: HTMLElement;
+  private objectiveTitleEl!: HTMLElement;
+  private objectiveTextEl!: HTMLElement;
+  private lastObjectiveKey = '';
 
   private bgmMuteBtn!: HTMLButtonElement;
   private muteBtn!: HTMLButtonElement;
   private pauseBtn!: HTMLButtonElement;
+  private fullscreenBtn!: HTMLButtonElement;
+  private titleFullscreenBtn!: HTMLButtonElement;
+  private fsNoticeEl!: HTMLElement;
+  private fsNoticeTimer: number | null = null;
+  private lastFullscreenState: boolean | null = null;
 
   // Bottom HUD
   private bottomBar!: HTMLElement;
@@ -168,8 +211,13 @@ export class GameHud {
 
   // Modals
   private titleBackdrop!: HTMLElement;
+  private titleStageCanvas!: HTMLCanvasElement;
+  private titleStageWidth = 1280;
+  private titleStageHeight = 720;
   private titleSubEl!: HTMLElement;
   private modeButtons!: Record<GameMode, HTMLButtonElement>;
+  private campaignBriefEl!: HTMLElement;
+  private startBtn!: HTMLButtonElement;
   private dayModeBtn!: HTMLButtonElement;
   private nightModeBtn!: HTMLButtonElement;
   private diffSectionEl!: HTMLElement;
@@ -278,6 +326,7 @@ export class GameHud {
 
   private pointerDetectHandler: (ev: PointerEvent) => void;
   private blurHandler: () => void;
+  private fullscreenChangeHandler: () => void;
 
   constructor(
     scene: Phaser.Scene,
@@ -306,7 +355,8 @@ export class GameHud {
     this.pointerDetectHandler = (ev: PointerEvent) => {
       if (ev.pointerType === 'touch' && !this.seenTouchPointer) {
         this.seenTouchPointer = true;
-        this.layout(this.scene.scale.width, this.scene.scale.height);
+        const zoom = this.scene.scale.zoom || 1;
+        this.layout(this.scene.scale.width * zoom, this.scene.scale.height * zoom);
       }
     };
     window.addEventListener('pointerdown', this.pointerDetectHandler, { passive: true });
@@ -314,8 +364,15 @@ export class GameHud {
     this.blurHandler = () => this.releaseAllHeldInputs();
     window.addEventListener('blur', this.blurHandler);
 
+    this.fullscreenChangeHandler = () => this.syncFullscreenButtons();
+    document.addEventListener('fullscreenchange', this.fullscreenChangeHandler);
+    document.addEventListener('webkitfullscreenchange', this.fullscreenChangeHandler);
+    document.addEventListener('mozfullscreenchange', this.fullscreenChangeHandler);
+    document.addEventListener('MSFullscreenChange', this.fullscreenChangeHandler);
+
     this.buildDom();
-    this.layout(scene.scale.width, scene.scale.height);
+    const initZoom = scene.scale.zoom || 1;
+    this.layout(scene.scale.width * initZoom, scene.scale.height * initZoom);
   }
 
   public getRootObjects(): Phaser.GameObjects.GameObject[] {
@@ -324,8 +381,16 @@ export class GameHud {
 
   public destroy(): void {
     this.releaseAllHeldInputs();
+    if (this.fsNoticeTimer !== null) {
+      window.clearTimeout(this.fsNoticeTimer);
+      this.fsNoticeTimer = null;
+    }
     window.removeEventListener('pointerdown', this.pointerDetectHandler);
     window.removeEventListener('blur', this.blurHandler);
+    document.removeEventListener('fullscreenchange', this.fullscreenChangeHandler);
+    document.removeEventListener('webkitfullscreenchange', this.fullscreenChangeHandler);
+    document.removeEventListener('mozfullscreenchange', this.fullscreenChangeHandler);
+    document.removeEventListener('MSFullscreenChange', this.fullscreenChangeHandler);
     this.root.innerHTML = '';
   }
 
@@ -490,7 +555,12 @@ export class GameHud {
     this.weatherRoundsEl = this.el('span', 'hud-weather-rounds', '2 RNDS');
     this.weatherBadgeEl.append(weatherLeft, this.weatherRoundsEl);
 
-    centerCluster.append(this.turnBannerEl, this.windBadgeEl, this.weatherBadgeEl);
+    this.objectiveBarEl = this.el('div', 'hud-objective-bar hud-hidden');
+    this.objectiveTitleEl = this.el('div', 'hud-objective-title', 'MISSION 1  •  BREACH THE PERIMETER');
+    this.objectiveTextEl = this.el('div', 'hud-objective-text', 'BREACH THE WALL & ENTER ENEMY TERRITORY');
+    this.objectiveBarEl.append(this.objectiveTitleEl, this.objectiveTextEl);
+
+    centerCluster.append(this.turnBannerEl, this.windBadgeEl, this.weatherBadgeEl, this.objectiveBarEl);
 
     // Right Cluster: Enemy Plate + Audio/Pause Buttons
     const rightCluster = this.el('div', 'hud-right');
@@ -528,7 +598,9 @@ export class GameHud {
       this.cb.onTogglePause();
     });
 
-    utilBtns.append(this.bgmMuteBtn, this.muteBtn, this.pauseBtn);
+    this.fullscreenBtn = this.createFullscreenButton('hud-util-btn hud-icon-btn');
+
+    utilBtns.append(this.bgmMuteBtn, this.muteBtn, this.pauseBtn, this.fullscreenBtn);
     rightCluster.append(this.enemyPlate, utilBtns);
 
     this.topBar.append(this.playerPlate, centerCluster, rightCluster);
@@ -734,22 +806,35 @@ export class GameHud {
     this.peekBtn.addEventListener('pointercancel', (ev) => endPeek(ev, false));
     this.peekBtn.addEventListener('lostpointercapture', () => endPeek(undefined, false));
 
-    // === TITLE OVERLAY ===
-    this.titleBackdrop = this.el('div', 'hud-modal-backdrop title-bg');
-    const titleCard = this.el('div', 'hud-modal-card');
-    titleCard.appendChild(this.el('h1', 'modal-title', 'IRON ARTILLERY DUEL'));
-    this.titleSubEl = this.el('div', 'modal-sub', 'TURN-BASED SCRAP YARD TANK COMBAT');
-    titleCard.appendChild(this.titleSubEl);
+    // === DEDICATED MAIN MENU SCREEN ===
+    this.titleBackdrop = this.el('div', 'title-screen');
+
+    this.titleStageCanvas = document.createElement('canvas');
+    this.titleStageCanvas.className = 'title-stage-canvas';
+    this.titleStageCanvas.setAttribute('aria-hidden', 'true');
+    this.titleBackdrop.appendChild(this.titleStageCanvas);
+
+    const titleHeader = this.el('header', 'title-header');
+    titleHeader.appendChild(this.el('h1', 'title-hero', 'IRON ARTILLERY DUEL'));
+    titleHeader.appendChild(this.el('div', 'title-hero-rule'));
+    this.titleSubEl = this.el('div', 'title-hero-sub', 'TURN-BASED SCRAP YARD TANK COMBAT');
+    titleHeader.appendChild(this.titleSubEl);
+    this.titleBackdrop.appendChild(titleHeader);
+
+    const titleCenterWrap = this.el('div', 'title-center-wrap');
+    const titleCard = this.el('div', 'title-center-panel');
 
     const modeGrid = this.el('div', 'mode-grid');
     this.modeButtons = {} as GameHud['modeButtons'];
     const modeDefs: { id: GameMode; title: string; sub: string }[] = [
-      { id: '1p', title: '1P VS AI', sub: 'SOLO CAMPAIGN' },
+      { id: '1p', title: '1P VS AI', sub: 'SKIRMISH DUEL' },
+      { id: 'campaign', title: 'CAMPAIGN', sub: 'MISSION 1' },
       { id: '2p', title: '2P LOCAL', sub: 'PASS & PLAY' },
     ];
     for (const m of modeDefs) {
       const btn = this.el('button', 'choice-btn');
       btn.type = 'button';
+      btn.dataset.mode = m.id;
       btn.append(this.el('span', 'choice-title', m.title), this.el('span', 'choice-sub', m.sub));
       btn.addEventListener('pointerdown', (ev) => {
         ev.stopPropagation();
@@ -760,6 +845,17 @@ export class GameHud {
       this.modeButtons[m.id] = btn;
     }
     titleCard.appendChild(modeGrid);
+
+    this.campaignBriefEl = this.el('div', 'campaign-brief-box hud-hidden');
+    this.campaignBriefEl.append(
+      this.el('div', 'campaign-brief-head', 'MISSION 1: BREACH THE PERIMETER'),
+      this.el(
+        'div',
+        'campaign-brief-body',
+        'Breach the perimeter wall, enter enemy territory, and reach the extraction zone. No turn timer • No acid rain.',
+      ),
+    );
+    titleCard.appendChild(this.campaignBriefEl);
 
     const lightingGrid = this.el('div', 'lighting-grid');
     this.dayModeBtn = this.el('button', 'choice-btn');
@@ -827,17 +923,10 @@ export class GameHud {
     );
     titleCard.appendChild(this.p2SectionEl);
 
-    this.titleControlsLineEl = this.el(
-      'div',
-      'modal-controls-line',
-      'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE',
-    );
-    titleCard.appendChild(this.titleControlsLineEl);
-
     const ctaRow = this.el('div', 'title-cta-row');
-    const startBtn = this.el('button', 'primary-btn', 'START BATTLE');
-    startBtn.type = 'button';
-    startBtn.addEventListener('click', (ev) => {
+    this.startBtn = this.el('button', 'primary-btn', 'START BATTLE');
+    this.startBtn.type = 'button';
+    this.startBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.cb.onStartGame();
     });
@@ -850,9 +939,19 @@ export class GameHud {
       this.openCustomization();
     });
 
-    ctaRow.append(startBtn, this.customizeBtn);
+    ctaRow.append(this.startBtn, this.customizeBtn);
     titleCard.appendChild(ctaRow);
-    this.titleBackdrop.appendChild(titleCard);
+
+    this.titleControlsLineEl = this.el(
+      'div',
+      'modal-controls-line',
+      'A/D MOVE   •   W/S AIM   •   1-4 SHELL   •   HOLD SPACE FIRE',
+    );
+    titleCard.appendChild(this.titleControlsLineEl);
+
+    titleCenterWrap.appendChild(titleCard);
+    this.titleBackdrop.appendChild(titleCenterWrap);
+    this.titleBackdrop.appendChild(this.el('div', 'title-bottom-spacer'));
 
     // === TANK CUSTOMIZATION OVERLAY (P1 & P2 LOCAL) ===
     this.customBackdrop = this.el('div', 'hud-modal-backdrop custom-bg hud-hidden');
@@ -1039,7 +1138,7 @@ export class GameHud {
     const bgmHeader = this.el('div', 'volume-row-header');
     const bgmLabel = this.el('label', 'volume-label', 'BGM VOLUME');
     bgmLabel.htmlFor = 'pause-bgm-slider';
-    this.bgmVolumeValueEl = this.el('span', 'volume-value', '50%');
+    this.bgmVolumeValueEl = this.el('span', 'volume-value', '80%');
     bgmHeader.append(bgmLabel, this.bgmVolumeValueEl);
 
     this.bgmVolumeSlider = document.createElement('input');
@@ -1049,8 +1148,8 @@ export class GameHud {
     this.bgmVolumeSlider.min = '0';
     this.bgmVolumeSlider.max = '100';
     this.bgmVolumeSlider.step = '1';
-    this.bgmVolumeSlider.value = '50';
-    this.bgmVolumeSlider.style.setProperty('--vol-pct', '50%');
+    this.bgmVolumeSlider.value = '80';
+    this.bgmVolumeSlider.style.setProperty('--vol-pct', '80%');
     this.bgmVolumeSlider.setAttribute('aria-label', 'BGM Volume');
     this.bgmVolumeSlider.addEventListener('pointerdown', (ev) => ev.stopPropagation());
     this.bgmVolumeSlider.addEventListener('input', (ev) => {
@@ -1069,7 +1168,7 @@ export class GameHud {
     const sfxHeader = this.el('div', 'volume-row-header');
     const sfxLabel = this.el('label', 'volume-label', 'SFX VOLUME');
     sfxLabel.htmlFor = 'pause-sfx-slider';
-    this.sfxVolumeValueEl = this.el('span', 'volume-value', '100%');
+    this.sfxVolumeValueEl = this.el('span', 'volume-value', '50%');
     sfxHeader.append(sfxLabel, this.sfxVolumeValueEl);
 
     this.sfxVolumeSlider = document.createElement('input');
@@ -1079,8 +1178,8 @@ export class GameHud {
     this.sfxVolumeSlider.min = '0';
     this.sfxVolumeSlider.max = '100';
     this.sfxVolumeSlider.step = '1';
-    this.sfxVolumeSlider.value = '100';
-    this.sfxVolumeSlider.style.setProperty('--vol-pct', '100%');
+    this.sfxVolumeSlider.value = '50';
+    this.sfxVolumeSlider.style.setProperty('--vol-pct', '50%');
     this.sfxVolumeSlider.setAttribute('aria-label', 'SFX Volume');
     this.sfxVolumeSlider.addEventListener('pointerdown', (ev) => ev.stopPropagation());
     this.sfxVolumeSlider.addEventListener('input', (ev) => {
@@ -1123,7 +1222,7 @@ export class GameHud {
 
     // === GAME OVER OVERLAY ===
     this.goBackdrop = this.el('div', 'hud-modal-backdrop go-bg hud-hidden');
-    const goCard = this.el('div', 'hud-modal-card compact');
+    const goCard = this.el('div', 'hud-modal-card go-modal-card');
     this.goTitleEl = this.el('h2', 'modal-title', 'VICTORY');
     this.goSubtitleEl = this.el('div', 'modal-sub', 'ENEMY TANK SHATTERED INTO SCRAP');
     this.goStatsEl = this.el('div', 'go-stats', '');
@@ -1144,6 +1243,11 @@ export class GameHud {
     goCard.append(this.goTitleEl, this.goSubtitleEl, this.goStatsEl, goBtns);
     this.goBackdrop.appendChild(goCard);
 
+    this.titleFullscreenBtn = this.createFullscreenButton('hud-util-btn hud-icon-btn hud-fs-floating');
+    this.fsNoticeEl = this.el('div', 'hud-fs-notice', '');
+    this.fsNoticeEl.setAttribute('role', 'status');
+    this.fsNoticeEl.setAttribute('aria-live', 'polite');
+
     this.root.append(
       this.topBar,
       this.bottomBar,
@@ -1154,6 +1258,8 @@ export class GameHud {
       this.handoffBackdrop,
       this.pauseBackdrop,
       this.goBackdrop,
+      this.titleFullscreenBtn,
+      this.fsNoticeEl,
     );
 
     this.refreshModeButtons();
@@ -1164,6 +1270,7 @@ export class GameHud {
     this.syncBgmButton(false);
     this.syncMasterMuteButton(false);
     this.syncPauseButton(false);
+    this.syncFullscreenButtons(true);
   }
 
   public setCustomization(custom: TankCustomization, animateUnlock = false): void {
@@ -1174,6 +1281,7 @@ export class GameHud {
     };
     this.refreshCustomizationUi(animateUnlock && !wasUnlocked && custom.unlocked);
     this.refreshWeaponCards(false);
+    this.renderTitleStage();
   }
 
   public isCustomizationOpen(): boolean {
@@ -1192,6 +1300,7 @@ export class GameHud {
     this.customMenuOpen = false;
     this.customBackdrop.classList.add('hud-hidden');
     this.titleBackdrop.classList.remove('hud-hidden');
+    this.renderTitleStage();
   }
 
   private setCustomTargetPlayer(target: 'p1' | 'p2'): void {
@@ -1222,6 +1331,7 @@ export class GameHud {
     }
     this.refreshCustomizationUi(false);
     this.refreshWeaponCards(false);
+    this.renderTitleStage();
     this.cb.onCustomizationChanged({
       ...this.customization,
       p2: { ...this.customization.p2 },
@@ -1485,10 +1595,334 @@ export class GameHud {
     ctx.restore();
   }
 
+  public renderTitleStage(): void {
+    if (!this.titleStageCanvas) return;
+    const w = Math.max(320, Math.round(this.titleStageWidth || window.innerWidth || 1280));
+    const h = Math.max(240, Math.round(this.titleStageHeight || window.innerHeight || 720));
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+    const backingW = Math.round(w * dpr);
+    const backingH = Math.round(h * dpr);
+
+    if (this.titleStageCanvas.width !== backingW || this.titleStageCanvas.height !== backingH) {
+      this.titleStageCanvas.width = backingW;
+      this.titleStageCanvas.height = backingH;
+    }
+
+    const ctx = this.titleStageCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const getTex = (key: string): HTMLImageElement | HTMLCanvasElement | null => {
+      if (!this.scene?.textures?.exists(key)) return null;
+      const img = this.scene.textures.get(key).getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined;
+      return img ?? null;
+    };
+
+    const isNight = this.selectedNightMode;
+    const isPortrait = w <= 680 && h > w;
+    const isShortLandscape = h <= 460 && !isPortrait;
+
+    // 1. Cinematic full-bleed sky base gradient
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
+    if (isNight) {
+      skyGrad.addColorStop(0, '#050912');
+      skyGrad.addColorStop(0.38, '#0c1527');
+      skyGrad.addColorStop(0.72, '#142138');
+      skyGrad.addColorStop(1, '#090d16');
+    } else {
+      skyGrad.addColorStop(0, '#231c17');
+      skyGrad.addColorStop(0.28, '#46382b');
+      skyGrad.addColorStop(0.62, '#7d6346');
+      skyGrad.addColorStop(0.84, '#5a432f');
+      skyGrad.addColorStop(1, '#1c1510');
+    }
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2. Painted industrial sky, clouds & distant silhouettes
+    const bgImg = getTex('scrapyard-bg');
+    if (bgImg && bgImg.width > 0 && bgImg.height > 0) {
+      const bgScale = Math.max((h * 1.06) / bgImg.height, w / bgImg.width);
+      const drawBgW = bgImg.width * bgScale;
+      const drawBgH = bgImg.height * bgScale;
+      const bgY = Math.min(0, h - drawBgH * 0.96);
+
+      ctx.save();
+      ctx.globalAlpha = isNight ? 0.36 : 0.84;
+      const startX = -((drawBgW - w) * 0.5);
+      for (let x = startX; x < w; x += drawBgW - 1) {
+        ctx.drawImage(bgImg, x, bgY, drawBgW, drawBgH);
+      }
+      ctx.restore();
+    }
+
+    // 3. Distant industrial cranes & gantries (softened back for poster depth)
+    const midImg = getTex('scrapyard-mid');
+    if (midImg && midImg.width > 0 && midImg.height > 0) {
+      const targetMidH = Phaser.Math.Clamp(h * (isPortrait ? 0.44 : 0.62), 200, 500);
+      const midScale = targetMidH / midImg.height;
+      const tileW = Math.max(1, Math.round(midImg.width * midScale));
+      const drawMidY = h - targetMidH;
+
+      ctx.save();
+      ctx.globalAlpha = isNight ? 0.45 : 0.68;
+      const centerOffset = ((w * 0.5) % tileW) - tileW;
+      for (let x = centerOffset; x < w + tileW; x += tileW - 1) {
+        ctx.drawImage(midImg, x, drawMidY, tileW, targetMidH);
+      }
+      ctx.restore();
+    }
+
+    // 4. Dramatic movie-poster color grading, stars (night), & volumetric light shafts
+    if (isNight) {
+      const nightWash = ctx.createLinearGradient(0, 0, 0, h);
+      nightWash.addColorStop(0, 'rgba(5, 10, 22, 0.72)');
+      nightWash.addColorStop(0.55, 'rgba(11, 20, 38, 0.48)');
+      nightWash.addColorStop(1, 'rgba(6, 9, 16, 0.84)');
+      ctx.fillStyle = nightWash;
+      ctx.fillRect(0, 0, w, h);
+
+      // Subtle starfield in upper sky
+      ctx.fillStyle = 'rgba(214, 232, 255, 0.5)';
+      const starSeeds = [
+        [0.07, 0.11], [0.15, 0.19], [0.22, 0.08], [0.31, 0.15], [0.42, 0.09],
+        [0.58, 0.1], [0.69, 0.07], [0.78, 0.18], [0.86, 0.11], [0.93, 0.16],
+        [0.11, 0.28], [0.89, 0.27],
+      ];
+      for (let i = 0; i < starSeeds.length; i++) {
+        const [sx, sy] = starSeeds[i];
+        ctx.beginPath();
+        ctx.arc(w * sx, h * sy, i % 3 === 0 ? 1.5 : 1.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      const duskWash = ctx.createLinearGradient(0, 0, 0, h);
+      duskWash.addColorStop(0, 'rgba(26, 19, 14, 0.56)');
+      duskWash.addColorStop(0.42, 'rgba(72, 49, 29, 0.14)');
+      duskWash.addColorStop(1, 'rgba(14, 10, 8, 0.76)');
+      ctx.fillStyle = duskWash;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    // Classic theatrical split rim-glow: cool steel-blue left vs warm amber-crimson right
+    const leftGlow = ctx.createRadialGradient(
+      w * 0.12,
+      h * (isPortrait ? 0.86 : 0.62),
+      16,
+      w * 0.12,
+      h * (isPortrait ? 0.86 : 0.62),
+      Math.max(w * 0.44, h * 0.52),
+    );
+    leftGlow.addColorStop(0, isNight ? 'rgba(78, 152, 240, 0.36)' : 'rgba(92, 162, 232, 0.28)');
+    leftGlow.addColorStop(0.5, isNight ? 'rgba(46, 98, 178, 0.14)' : 'rgba(66, 112, 164, 0.1)');
+    leftGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = leftGlow;
+    ctx.fillRect(0, 0, w, h);
+
+    const rightGlow = ctx.createRadialGradient(
+      w * 0.88,
+      h * (isPortrait ? 0.86 : 0.62),
+      16,
+      w * 0.88,
+      h * (isPortrait ? 0.86 : 0.62),
+      Math.max(w * 0.44, h * 0.52),
+    );
+    rightGlow.addColorStop(0, isNight ? 'rgba(238, 104, 62, 0.34)' : 'rgba(244, 134, 66, 0.32)');
+    rightGlow.addColorStop(0.5, isNight ? 'rgba(182, 68, 42, 0.14)' : 'rgba(198, 92, 44, 0.12)');
+    rightGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = rightGlow;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle diagonal volumetric light shafts converging behind the title
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const drawLightShaft = (x0: number, y0: number, x1: number, y1: number, spread: number, color: string): void => {
+      const g = ctx.createLinearGradient(x0, y0, x1, y1);
+      g.addColorStop(0, color);
+      g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1 - spread, y1);
+      ctx.lineTo(x1 + spread, y1);
+      ctx.closePath();
+      ctx.fill();
+    };
+    drawLightShaft(
+      w * 0.04,
+      h * 0.92,
+      w * 0.42,
+      h * 0.04,
+      w * 0.11,
+      isNight ? 'rgba(110, 174, 255, 0.12)' : 'rgba(248, 206, 136, 0.12)',
+    );
+    drawLightShaft(
+      w * 0.96,
+      h * 0.92,
+      w * 0.58,
+      h * 0.04,
+      w * 0.11,
+      isNight ? 'rgba(255, 146, 94, 0.11)' : 'rgba(255, 178, 104, 0.13)',
+    );
+    ctx.restore();
+
+    // Clean central negative-space vertical shadow channel so title & buttons read effortlessly
+    const centerShadow = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.52,
+      Math.min(w, h) * 0.05,
+      w * 0.5,
+      h * 0.52,
+      Math.max(w * 0.36, h * 0.52),
+    );
+    centerShadow.addColorStop(0, isNight ? 'rgba(6, 10, 18, 0.58)' : 'rgba(18, 13, 10, 0.52)');
+    centerShadow.addColorStop(0.65, isNight ? 'rgba(6, 10, 18, 0.24)' : 'rgba(18, 13, 10, 0.2)');
+    centerShadow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = centerShadow;
+    ctx.fillRect(0, 0, w, h);
+
+    // 5. Dramatic Movie-Poster Hero Tanks framing Left & Right edges (no floating boxes or terrain)
+    const leftPoster = getTex('poster-tank-left');
+    const rightPoster = getTex('poster-tank-right');
+
+    const drawPosterTank = (
+      img: HTMLImageElement | HTMLCanvasElement | null,
+      side: 'left' | 'right',
+      srcBox: { sx: number; sy: number; sw: number; sh: number },
+    ): void => {
+      if (!img || img.width <= 0 || img.height <= 0) return;
+
+      const aspect = srcBox.sw / srcBox.sh;
+      let targetW: number;
+      let drawX: number;
+      let drawY: number;
+
+      if (isPortrait) {
+        // Portrait phone: oversized hero tanks looming from bottom-left and bottom-right corners
+        targetW = Math.round(w * 0.64);
+        const targetH = Math.round(targetW / aspect);
+        drawY = Math.round(h - targetH * 0.88);
+        drawX = side === 'left' ? Math.round(-targetW * 0.26) : Math.round(w - targetW * 0.74);
+      } else if (isShortLandscape) {
+        // Landscape phone (e.g. 844x390): bold side-framing with wide clear middle lane
+        targetW = Math.round(Math.min(w * 0.36, h * 0.92 * aspect));
+        const targetH = Math.round(targetW / aspect);
+        drawY = Math.round(h - targetH * 0.84);
+        drawX = side === 'left' ? Math.round(-targetW * 0.24) : Math.round(w - targetW * 0.76);
+      } else {
+        // Desktop / tablet: iconic oversized movie-poster tank framing bleeding off left & right edges
+        targetW = Math.round(Math.min(w * 0.42, h * 0.78 * aspect));
+        const targetH = Math.round(targetW / aspect);
+        drawY = Math.round(h - targetH * 0.86);
+        drawX = side === 'left' ? Math.round(-targetW * 0.22) : Math.round(w - targetW * 0.78);
+      }
+
+      const targetH = Math.round(targetW / aspect);
+
+      // Subtle colored rim-light aura hugging the tank silhouette
+      const auraX = side === 'left' ? drawX + targetW * 0.55 : drawX + targetW * 0.45;
+      const auraY = drawY + targetH * 0.48;
+      const aura = ctx.createRadialGradient(auraX, auraY, targetW * 0.08, auraX, auraY, targetW * 0.62);
+      if (side === 'left') {
+        aura.addColorStop(0, isNight ? 'rgba(92, 166, 255, 0.28)' : 'rgba(104, 172, 240, 0.22)');
+      } else {
+        aura.addColorStop(0, isNight ? 'rgba(255, 114, 72, 0.28)' : 'rgba(248, 128, 72, 0.24)');
+      }
+      aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = aura;
+      ctx.fillRect(auraX - targetW * 0.65, auraY - targetW * 0.65, targetW * 1.3, targetW * 1.3);
+
+      // Draw hero tank artwork with cinematic shadow depth
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+      ctx.shadowBlur = isPortrait ? 20 : 32;
+      ctx.shadowOffsetX = side === 'left' ? 10 : -10;
+      ctx.shadowOffsetY = 14;
+      if (isNight) {
+        ctx.filter = 'brightness(0.84) contrast(1.08) saturate(0.92)';
+      } else {
+        ctx.filter = 'contrast(1.05) saturate(1.04)';
+      }
+      ctx.drawImage(img, srcBox.sx, srcBox.sy, srcBox.sw, srcBox.sh, drawX, drawY, targetW, targetH);
+      ctx.restore();
+    };
+
+    // Crop tightly around each 1024x1024 tank artwork
+    drawPosterTank(leftPoster, 'left', { sx: 118, sy: 422, sw: 784, sh: 598 });
+    drawPosterTank(rightPoster, 'right', { sx: 118, sy: 428, sw: 786, sh: 592 });
+
+    // 6. Soft cinematic smoke haze along the bottom edge so tanks anchor organically into the poster
+    const bottomSmoke = ctx.createLinearGradient(0, h * 0.72, 0, h);
+    if (isNight) {
+      bottomSmoke.addColorStop(0, 'rgba(6, 9, 16, 0)');
+      bottomSmoke.addColorStop(0.62, 'rgba(7, 11, 20, 0.56)');
+      bottomSmoke.addColorStop(1, 'rgba(4, 7, 13, 0.92)');
+    } else {
+      bottomSmoke.addColorStop(0, 'rgba(22, 16, 12, 0)');
+      bottomSmoke.addColorStop(0.62, 'rgba(20, 14, 10, 0.52)');
+      bottomSmoke.addColorStop(1, 'rgba(12, 9, 7, 0.9)');
+    }
+    ctx.fillStyle = bottomSmoke;
+    ctx.fillRect(0, h * 0.72, w, h * 0.28);
+
+    // 7. Subtle drifting glowing sparks / embers near the left & right edges (clear of center buttons)
+    ctx.save();
+    const embers: [number, number, number, number][] = [
+      [0.08, 0.78, 2.2, 0.75], [0.14, 0.64, 1.6, 0.62], [0.19, 0.84, 1.8, 0.7],
+      [0.24, 0.56, 1.4, 0.52], [0.06, 0.52, 1.5, 0.48], [0.17, 0.43, 1.3, 0.42],
+      [0.92, 0.76, 2.4, 0.82], [0.85, 0.61, 1.8, 0.68], [0.81, 0.85, 2.0, 0.74],
+      [0.76, 0.53, 1.5, 0.56], [0.94, 0.49, 1.6, 0.5], [0.84, 0.41, 1.4, 0.44],
+    ];
+    for (const [ex, ey, er, ea] of embers) {
+      const px = w * ex;
+      const py = h * ey;
+      const isLeftSide = ex < 0.5;
+      const glow = ctx.createRadialGradient(px, py, 0.5, px, py, er * 3.8);
+      if (isLeftSide && isNight) {
+        glow.addColorStop(0, `rgba(176, 224, 255, ${ea})`);
+        glow.addColorStop(0.45, `rgba(98, 174, 255, ${ea * 0.45})`);
+      } else {
+        glow.addColorStop(0, `rgba(255, 234, 168, ${ea})`);
+        glow.addColorStop(0.45, `rgba(248, 132, 54, ${ea * 0.5})`);
+      }
+      glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(px, py, er * 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // 8. Perimeter movie-poster vignette + subtle metallic frame rule
+    const vig = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.46,
+      Math.min(w, h) * 0.3,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.78,
+    );
+    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vig.addColorStop(1, isNight ? 'rgba(3, 6, 12, 0.58)' : 'rgba(14, 9, 6, 0.52)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+
+    if (!isShortLandscape) {
+      const inset = isPortrait ? 10 : 14;
+      ctx.strokeStyle = isNight ? 'rgba(130, 170, 224, 0.16)' : 'rgba(242, 208, 132, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(inset + 0.5, inset + 0.5, w - inset * 2 - 1, h - inset * 2 - 1);
+    }
+
+    ctx.restore();
+  }
+
   public setMode(mode: GameMode): void {
     this.selectedMode = mode;
     this.refreshModeButtons();
     this.syncPlateTitles();
+    this.renderTitleStage();
   }
 
   public setNightMode(nightMode: boolean): void {
@@ -1496,6 +1930,7 @@ export class GameHud {
     this.refreshNightButtons();
     this.refreshWeaponCards(false);
     this.syncControlsHintText();
+    this.renderTitleStage();
   }
 
   private refreshNightButtons(): void {
@@ -1512,6 +1947,7 @@ export class GameHud {
     this.selectedDifficulty = difficulty;
     this.refreshDifficultyButtons();
     this.syncPlateTitles();
+    this.renderTitleStage();
   }
 
   public setMapName(mapName: string): void {
@@ -1580,15 +2016,20 @@ export class GameHud {
 
   private refreshModeButtons(): void {
     const is2p = this.selectedMode === '2p';
-    const colors: Record<GameMode, string> = { '1p': '#e09f3e', '2p': '#5b9fe3' };
-    for (const id of ['1p', '2p'] as GameMode[]) {
+    const isCampaign = this.selectedMode === 'campaign';
+    const colors: Record<GameMode, string> = { '1p': '#e09f3e', campaign: '#7cb342', '2p': '#5b9fe3' };
+    for (const id of ['1p', 'campaign', '2p'] as GameMode[]) {
       const btn = this.modeButtons[id];
       const active = id === this.selectedMode;
       btn.classList.toggle('selected', active);
       btn.style.background = active ? colors[id] : 'rgba(42, 33, 27, 0.92)';
     }
+    this.campaignBriefEl?.classList.toggle('hud-hidden', !isCampaign);
     this.diffSectionEl.classList.toggle('hud-hidden', is2p);
     this.p2SectionEl.classList.toggle('hud-hidden', !is2p);
+    if (this.startBtn) {
+      this.startBtn.textContent = isCampaign ? 'START MISSION 1' : 'START BATTLE';
+    }
   }
 
   private refreshDifficultyButtons(): void {
@@ -1605,6 +2046,9 @@ export class GameHud {
     if (this.selectedMode === '2p') {
       this.playerTitleEl.textContent = 'PLAYER 1';
       this.enemyTitleEl.textContent = 'PLAYER 2';
+    } else if (this.selectedMode === 'campaign') {
+      this.playerTitleEl.textContent = 'YOU  •  IRON VANGUARD';
+      this.enemyTitleEl.textContent = 'DEFENDERS';
     } else {
       this.playerTitleEl.textContent = 'YOU  •  IRON VANGUARD';
       this.enemyTitleEl.textContent = `AI  •  ${DIFFICULTY_INFO[this.selectedDifficulty].label}`;
@@ -1631,6 +2075,92 @@ export class GameHud {
     this.lastPausedState = paused;
     this.pauseBtn.textContent = paused ? 'RESUME' : 'PAUSE';
     this.pauseBtn.classList.toggle('paused-active', paused);
+  }
+
+  private createFullscreenButton(className: string): HTMLButtonElement {
+    const btn = this.el('button', className);
+    btn.type = 'button';
+    btn.setAttribute('data-action', 'toggle-fullscreen');
+    btn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+    });
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void this.toggleFullscreen();
+    });
+    return btn;
+  }
+
+  private async toggleFullscreen(): Promise<void> {
+    const doc = document as VendorDocument;
+    const rootEl = document.documentElement as VendorElement;
+
+    try {
+      if (getFullscreenElement()) {
+        const exitFn =
+          doc.exitFullscreen?.bind(doc) ??
+          doc.webkitExitFullscreen?.bind(doc) ??
+          doc.mozCancelFullScreen?.bind(doc) ??
+          doc.msExitFullscreen?.bind(doc);
+        if (!exitFn) {
+          this.showFullscreenNotice('Fullscreen unavailable in this browser');
+          return;
+        }
+        await Promise.resolve(exitFn());
+      } else {
+        const requestFn =
+          rootEl.requestFullscreen?.bind(rootEl) ??
+          rootEl.webkitRequestFullscreen?.bind(rootEl) ??
+          rootEl.mozRequestFullScreen?.bind(rootEl) ??
+          rootEl.msRequestFullscreen?.bind(rootEl);
+        const explicitlyDisabled =
+          doc.fullscreenEnabled === false &&
+          doc.webkitFullscreenEnabled !== true &&
+          doc.mozFullScreenEnabled !== true &&
+          doc.msFullscreenEnabled !== true;
+        if (!requestFn || explicitlyDisabled) {
+          this.showFullscreenNotice('Fullscreen unavailable in this browser');
+          return;
+        }
+        await Promise.resolve(requestFn());
+      }
+      this.syncFullscreenButtons();
+    } catch {
+      this.showFullscreenNotice('Fullscreen unavailable in this browser');
+      this.syncFullscreenButtons();
+    }
+  }
+
+  private syncFullscreenButtons(force = false): void {
+    const isFs = Boolean(getFullscreenElement());
+    if (!force && this.lastFullscreenState === isFs) return;
+    this.lastFullscreenState = isFs;
+
+    const iconHtml = isFs ? SVG_FULLSCREEN_EXIT : SVG_FULLSCREEN_ENTER;
+    const label = isFs ? 'Exit fullscreen' : 'Enter fullscreen';
+    const pressed = isFs ? 'true' : 'false';
+
+    for (const btn of [this.fullscreenBtn, this.titleFullscreenBtn]) {
+      if (!btn) continue;
+      btn.innerHTML = iconHtml;
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      btn.setAttribute('aria-pressed', pressed);
+      btn.classList.toggle('fullscreen-active', isFs);
+    }
+  }
+
+  private showFullscreenNotice(message: string): void {
+    if (!this.fsNoticeEl) return;
+    this.fsNoticeEl.textContent = message;
+    this.fsNoticeEl.classList.add('visible');
+    if (this.fsNoticeTimer !== null) {
+      window.clearTimeout(this.fsNoticeTimer);
+    }
+    this.fsNoticeTimer = window.setTimeout(() => {
+      this.fsNoticeTimer = null;
+      this.fsNoticeEl?.classList.remove('visible');
+    }, 2200);
   }
 
   private syncVolumeSliders(
@@ -1740,6 +2270,8 @@ export class GameHud {
   }
 
   public layout(viewW: number, viewH: number): void {
+    this.titleStageWidth = Math.max(320, Math.round(viewW));
+    this.titleStageHeight = Math.max(240, Math.round(viewH));
     const coarsePointer =
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
@@ -1756,6 +2288,7 @@ export class GameHud {
       this.flightPromptEl.textContent = 'PRESS SPACE OR CLICK TO SPLIT SHELL!';
       this.handoffHintEl.textContent = 'PRESS SPACE OR ENTER TO BEGIN TURN';
     }
+    this.renderTitleStage();
   }
 
   public setLastShotPower(power01: number | null): void {
@@ -1788,6 +2321,7 @@ export class GameHud {
     sfxVolume: number,
     peekState: { visible: boolean; side: 'left' | 'right'; active: boolean },
     nightMode: boolean,
+    campaignState: CampaignHudState | null = null,
   ): void {
     if (this.selectedMode !== gameMode) {
       this.setMode(gameMode);
@@ -1834,14 +2368,33 @@ export class GameHud {
     if (this.lastVisibilityMask !== visMask) {
       this.lastVisibilityMask = visMask;
       this.titleBackdrop.classList.toggle('hud-hidden', !showTitle);
+      if (showTitle) {
+        this.renderTitleStage();
+      }
       this.customBackdrop.classList.toggle('hud-hidden', !showCustom);
       this.goBackdrop.classList.toggle('hud-hidden', !showGo);
       this.handoffBackdrop.classList.toggle('hud-hidden', !showHandoff);
       this.pauseBackdrop.classList.toggle('hud-hidden', !showPaused);
       this.topBar.classList.toggle('hud-hidden', !showPlay);
+      this.titleFullscreenBtn.classList.toggle('hud-hidden', showPlay);
       this.pauseBtn.classList.toggle('hud-hidden', screen !== 'playing');
       this.bottomBar.classList.toggle('hud-hidden', !showControlBar);
       this.flightPromptEl.classList.toggle('hud-hidden', !showFlightPrompt);
+    }
+
+    // Campaign Objective Banner
+    const showObj = showPlay && Boolean(campaignState?.active);
+    const objKey = showObj
+      ? `1:${campaignState!.missionId}:${campaignState!.missionTitle}:${campaignState!.objectiveText}:${campaignState!.territoryEntered ? '1' : '0'}`
+      : '0';
+    if (this.lastObjectiveKey !== objKey) {
+      this.lastObjectiveKey = objKey;
+      this.objectiveBarEl.classList.toggle('hud-hidden', !showObj);
+      if (showObj && campaignState) {
+        this.objectiveTitleEl.textContent = `MISSION ${campaignState.missionId}  •  ${campaignState.missionTitle}`;
+        this.objectiveTextEl.textContent = campaignState.objectiveText;
+        this.objectiveBarEl.classList.toggle('territory-entered', campaignState.territoryEntered);
+      }
     }
 
     if (this.lastPeekVisible !== peekState.visible) {
@@ -1856,7 +2409,7 @@ export class GameHud {
         this.peekBtn.innerHTML = peekState.side === 'right' ? SVG_ARROW_RIGHT : SVG_ARROW_LEFT;
         this.peekBtn.setAttribute(
           'aria-label',
-          peekState.side === 'right' ? 'Peek at enemy to the right' : 'Peek at enemy to the left',
+          peekState.side === 'right' ? 'Peek ahead to the right' : 'Peek back to the left',
         );
       }
       if (this.lastPeekActive !== peekState.active) {
@@ -1910,6 +2463,9 @@ export class GameHud {
         this.playerHpFillEl.classList.toggle('low', pLow);
       }
 
+      if (campaignState?.active) {
+        this.enemyTitleEl.textContent = `DEFENDERS  •  ${campaignState.enemiesAlive}/${campaignState.enemiesTotal}`;
+      }
       const eHpRatio = Phaser.Math.Clamp(enemy.hp / enemy.maxHp, 0, 1);
       const eHpStr = `${Math.ceil(enemy.hp)} / ${enemy.maxHp}`;
       if (this.lastEnemyHpStr !== eHpStr) {
@@ -1924,34 +2480,105 @@ export class GameHud {
     }
 
     if (showGo) {
-      const goKey = `${stats.mode}:${stats.nightMode}:${stats.winner}:${stats.turns}:${stats.playerShots}:${Math.round(stats.playerDamageDealt)}:${stats.p2Shots}:${Math.round(stats.p2DamageDealt)}:${stats.difficulty}`;
+      const goBannerKey = '#e09f3e|GAME OVER|#f2d084';
+      if (this.lastBannerKey !== goBannerKey) {
+        this.lastBannerKey = goBannerKey;
+        this.turnBannerEl.style.borderColor = '#e09f3e';
+        this.turnLabelEl.textContent = campaignState?.active ? 'MISSION END' : 'GAME OVER';
+        this.turnLabelEl.style.color = '#f2d084';
+      }
+      if (this.lastTimerStr !== '--') {
+        this.lastTimerStr = '--';
+        this.turnTimerEl.textContent = '--';
+      }
+      if (this.lastTimerWidth !== '0%') {
+        this.lastTimerWidth = '0%';
+        this.turnTimerFillEl.style.width = '0%';
+      }
+
+      const p1HpRem = Math.max(0, Math.ceil(player.hp));
+      const p2HpRem = Math.max(0, Math.ceil(enemy.hp));
+      const campKey = campaignState?.active
+        ? `:${campaignState.missionId}:${campaignState.enemiesAlive}/${campaignState.enemiesTotal}:${campaignState.objectiveReached ? 1 : 0}`
+        : '';
+      const goKey = `${stats.mode}:${stats.nightMode}:${stats.winner}:${stats.turns}:${stats.playerShots}:${stats.playerDirectHits}:${Math.round(stats.playerDamageDealt)}:${stats.p2Shots}:${stats.p2DirectHits}:${Math.round(stats.p2DamageDealt)}:${p1HpRem}:${p2HpRem}:${stats.difficulty}${campKey}`;
       if (this.lastGoKey !== goKey) {
         this.lastGoKey = goKey;
-        const battleTimeTag = stats.nightMode ? '   •   Night Battle' : '';
-        if (stats.mode === '2p') {
-          const p1Won = stats.winner === 'player';
+        const is2p = stats.mode === '2p';
+        const isCampaign = stats.mode === 'campaign';
+        const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
+        const p1Won = stats.winner === 'player';
+        const p2Won = stats.winner === 'enemy';
+
+        if (isCampaign) {
+          this.goTitleEl.textContent = p1Won ? 'MISSION 1 COMPLETE' : 'MISSION FAILED';
+          this.goTitleEl.style.color = p1Won ? '#a9e667' : '#e46958';
+          this.goSubtitleEl.textContent = p1Won
+            ? 'PERIMETER BREACHED  •  EXTRACTION ZONE REACHED'
+            : 'YOUR TANK WAS DESTROYED IN ENEMY TERRITORY';
+          this.goSubtitleEl.style.color = '#d4c8b8';
+        } else if (is2p) {
           this.goTitleEl.textContent = p1Won ? 'PLAYER 1 VICTORY' : 'PLAYER 2 VICTORY';
           this.goTitleEl.style.color = '#f2d084';
           this.goSubtitleEl.textContent = p1Won
             ? 'PLAYER 2 TANK SHATTERED INTO SCRAP'
             : 'PLAYER 1 TANK SHATTERED INTO SCRAP';
           this.goSubtitleEl.style.color = p1Won ? '#8fc2f5' : '#ff9685';
-          this.goStatsEl.textContent =
-            `Mode: 2P Local${battleTimeTag}   •   Turns: ${stats.turns}\n` +
-            `P1: ${stats.playerShots} Shots, ${Math.round(stats.playerDamageDealt)} Dmg   •   P2: ${stats.p2Shots} Shots, ${Math.round(stats.p2DamageDealt)} Dmg`;
         } else {
-          const won = stats.winner === 'player';
-          const diffLabel = DIFFICULTY_INFO[stats.difficulty].label;
-          this.goTitleEl.textContent = won ? 'VICTORY' : 'DEFEAT';
-          this.goTitleEl.style.color = won ? '#f2d084' : '#e46958';
-          this.goSubtitleEl.textContent = won
+          this.goTitleEl.textContent = p1Won ? 'VICTORY' : 'DEFEAT';
+          this.goTitleEl.style.color = p1Won ? '#f2d084' : '#e46958';
+          this.goSubtitleEl.textContent = p1Won
             ? `AI (${diffLabel}) SHATTERED INTO SCRAP`
             : `DEFEATED BY ${diffLabel} AI`;
           this.goSubtitleEl.style.color = '#d4c8b8';
-          this.goStatsEl.textContent =
-            `Difficulty: ${diffLabel}${battleTimeTag}   •   Turns: ${stats.turns}   •   Shots: ${stats.playerShots}\n` +
-            `Direct Hits: ${stats.playerDirectHits}   •   Damage Dealt: ${Math.round(stats.playerDamageDealt)}`;
         }
+
+        const p1Acc = stats.playerShots > 0 ? `${Math.round((stats.playerDirectHits / stats.playerShots) * 100)}%` : '—';
+        const p2Acc = stats.p2Shots > 0 ? `${Math.round((stats.p2DirectHits / stats.p2Shots) * 100)}%` : '—';
+        const modeLabel = isCampaign
+          ? `CAMPAIGN M1 (${diffLabel})`
+          : is2p
+            ? '2P LOCAL'
+            : `1P VS AI (${diffLabel})`;
+        const timeLabel = stats.nightMode ? 'NIGHT BATTLE' : 'DAY BATTLE';
+        const rightColLabel = isCampaign ? 'DEFENDERS' : is2p ? 'PLAYER 2' : `AI (${diffLabel})`;
+
+        this.goStatsEl.innerHTML = '';
+
+        const metaStrip = this.el('div', 'go-meta-strip', `${modeLabel}  •  ${timeLabel}  •  ${stats.turns} TURNS`);
+        const table = this.el('table', 'go-stats-table');
+        const thead = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        const thStat = this.el('th', 'col-stat', 'STAT');
+        const thP1 = this.el('th', `col-p1${p1Won ? ' winner-col' : ''}`, p1Won ? '★ PLAYER 1' : 'PLAYER 1');
+        const thP2 = this.el('th', `col-p2${p2Won ? ' winner-col' : ''}`, p2Won ? `★ ${rightColLabel}` : rightColLabel);
+        headRow.append(thStat, thP1, thP2);
+        thead.appendChild(headRow);
+
+        const tbody = document.createElement('tbody');
+        const enemyArmorLabel =
+          isCampaign && campaignState
+            ? `${campaignState.enemiesAlive} / ${campaignState.enemiesTotal} UP`
+            : `${p2HpRem} / ${enemy.maxHp}`;
+        const rows: [string, string, string][] = [
+          ['Shots Fired', String(stats.playerShots), String(stats.p2Shots)],
+          ['Direct Hits', String(stats.playerDirectHits), String(stats.p2DirectHits)],
+          ['Accuracy', p1Acc, p2Acc],
+          ['Damage Dealt', String(Math.round(stats.playerDamageDealt)), String(Math.round(stats.p2DamageDealt))],
+          ['Armor Left', `${p1HpRem} / ${player.maxHp}`, enemyArmorLabel],
+        ];
+        for (const [label, v1, v2] of rows) {
+          const tr = document.createElement('tr');
+          tr.append(
+            this.el('td', 'col-stat', label),
+            this.el('td', `col-p1${p1Won ? ' winner-col' : ''}`, v1),
+            this.el('td', `col-p2${p2Won ? ' winner-col' : ''}`, v2),
+          );
+          tbody.appendChild(tr);
+        }
+
+        table.append(thead, tbody);
+        this.goStatsEl.append(metaStrip, table);
       }
       return;
     }
@@ -1979,9 +2606,14 @@ export class GameHud {
       this.enemyPlate.classList.toggle('active-enemy', enemyActive);
     }
 
-    let bannerColor = '#7c6855';
-    let bannerTitle = 'SETTLING';
-    let bannerTextColor = '#dfd2c2';
+    const noTimer = Boolean(campaignState?.noTurnTimer);
+    const isRoundFinished =
+      phase === 'gameover' ||
+      (phase === 'settling' &&
+        (player.hp <= 0 || (!campaignState?.active && enemy.hp <= 0) || Boolean(campaignState?.objectiveReached)));
+    let bannerColor = isRoundFinished ? '#e09f3e' : '#7c6855';
+    let bannerTitle = isRoundFinished ? 'GAME OVER' : 'SETTLING';
+    let bannerTextColor = isRoundFinished ? '#f2d084' : '#dfd2c2';
     if (phase === 'player_aim' || phase === 'turn_handoff') {
       if (gameMode === '2p') {
         const isP1 = activePlayer === 'player';
@@ -1989,7 +2621,7 @@ export class GameHud {
         bannerTitle = isP1 ? "PLAYER 1'S TURN" : "PLAYER 2'S TURN";
         bannerTextColor = isP1 ? '#a6d4ff' : '#ff9d8f';
       } else {
-        bannerColor = turnTimeLeft <= 5 ? '#e35442' : '#5b9fe3';
+        bannerColor = !noTimer && turnTimeLeft <= 5 ? '#e35442' : '#5b9fe3';
         bannerTitle = 'YOUR TURN';
         bannerTextColor = '#a6d4ff';
       }
@@ -2032,6 +2664,14 @@ export class GameHud {
       nextTimerColor = '#f6d478';
       nextTimerWidth = '100%';
       nextTimerBgColor = activePlayer === 'player' ? '#5b9fe3' : '#e46b56';
+    } else if (phase === 'player_aim' && noTimer) {
+      if (this.lastTimerStr !== 'NO LIMIT') {
+        this.lastTimerStr = 'NO LIMIT';
+        this.turnTimerEl.textContent = 'NO LIMIT';
+      }
+      nextTimerColor = '#a9e667';
+      nextTimerWidth = '100%';
+      nextTimerBgColor = '#7cb342';
     } else if (phase === 'player_aim') {
       const timeRatio = Phaser.Math.Clamp(turnTimeLeft / Math.max(1, turnTimeMax), 0, 1);
       const timeStr = turnTimeLeft < 10 ? `${turnTimeLeft.toFixed(1)}s` : `${Math.ceil(turnTimeLeft)}s`;

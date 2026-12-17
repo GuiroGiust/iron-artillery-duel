@@ -434,6 +434,22 @@ export class NightLightingSystem {
       .setVisible(false);
   }
 
+  public onResize(cssW: number, cssH: number, dpr = 1): void {
+    const safeW = Math.max(1, cssW);
+    const safeH = Math.max(1, cssH);
+    // Preserve exact viewport aspect ratio (critical on portrait mobile) while staying GPU-friendly
+    const maxLongEdge = dpr >= 2 ? 576 : 480;
+    const scale = Math.min(1, maxLongEdge / Math.max(safeW, safeH));
+    const targetW = Math.max(160, Math.round((safeW * scale) / 2) * 2);
+    const targetH = Math.max(160, Math.round((safeH * scale) / 2) * 2);
+    if (targetW === this.lightTexW && targetH === this.lightTexH) return;
+    this.lightTexW = targetW;
+    this.lightTexH = targetH;
+    if (this.darknessRT) {
+      this.darknessRT.resize(targetW, targetH);
+    }
+  }
+
   public isEnabled(): boolean {
     return this.enabled;
   }
@@ -557,7 +573,7 @@ export class NightLightingSystem {
 
       const rightX = Math.round(tw.x + halfW + 5);
       const rightAnchorX = Math.round(tw.x + halfW - 9);
-      const rightGroundY = terrain.findSurfaceBelow(Math.min(WORLD_W - 20, rightX + 42), mountY + 12);
+      const rightGroundY = terrain.findSurfaceBelow(Math.min(terrain.getWorldWidth() - 20, rightX + 42), mountY + 12);
       const rightConeLen = Phaser.Math.Clamp(rightGroundY - mountY + 75, 250, 410);
 
       this.scenarioLights.push({
@@ -1600,91 +1616,91 @@ export class NightLightingSystem {
         let specLift = 0;
 
         if (shellType === 'he') {
-          // Rich glowing nose band (supports custom HE shell hues)
+          // Vivid golden-amber warhead band (or custom HE shell hue) at nx ~0.62..0.78
           const isHeNoseBand = useCustomHe
-            ? nx >= 0.65 && nx <= 0.85 && (chroma > 0.22 || lum > 0.52)
-            : nx >= 0.65 && nx <= 0.85 && r > 155 && g > 70;
+            ? nx >= 0.62 && nx <= 0.8 && (chroma > 0.2 || lum > 0.52)
+            : nx >= 0.62 && nx <= 0.78 && r > 140 && g > 75 && r > b * 1.8;
           if (isHeNoseBand) {
-            brightnessMult = 1.14;
-            satBoost = 1.26;
-            specLift = ny < 0.42 ? 0.14 : 0.04;
-          } else if (nx <= 0.18 && r > 115 && g > 85) {
-            // Warm gleaming brass base rim
-            brightnessMult = 1.06;
-            satBoost = 1.16;
-            specLift = lum > 0.56 ? 0.12 : 0.02;
-          } else if ((ny < 0.4 && lum > 0.36) || (nx > 0.78 && ny < 0.54 && lum > 0.3)) {
-            // Crisp upper metallic specular & nose tip gleam
-            brightnessMult = 1.08;
-            satBoost = 1.04;
+            brightnessMult = 1.2;
+            satBoost = 1.3;
+            specLift = ny < 0.46 ? 0.14 : 0.04;
+          } else if (nx >= 0.12 && nx <= 0.24 && r > 105 && g > 68 && r > b * 1.35) {
+            // Warm gleaming copper driving band
+            brightnessMult = 1.1;
+            satBoost = 1.2;
+            specLift = lum > 0.5 ? 0.1 : 0.02;
+          } else if ((ny < 0.44 && lum > 0.34) || (nx > 0.74 && ny < 0.54 && lum > 0.28)) {
+            // Crisp upper metallic casing & ogive nose cone specular
+            brightnessMult = 1.1;
+            satBoost = 1.05;
             specLift = 0.14;
           }
         } else if (shellType === 'scatter') {
-          // Vivid glowing ember-orange energy ring near nose
-          if (nx >= 0.49 && nx <= 0.66 && r > 180 && g > 72) {
-            brightnessMult = 1.14;
-            satBoost = 1.24;
-            specLift = lum > 0.68 ? 0.16 : 0.04;
-          } else if (r > 105 && r > b * 1.35) {
-            // Deep saturated rust-orange segmented hull
-            brightnessMult = 1.02;
-            satBoost = 1.18;
-            specLift = ny < 0.38 && lum > 0.44 ? 0.12 : 0;
-          } else if ((nx > 0.76 && ny < 0.52 && lum > 0.26) || (ny < 0.38 && lum > 0.36)) {
-            // Crisp nose tip & steel segment highlight
+          // Vivid glowing ember-orange warhead payload band at nx ~0.60..0.76
+          if (nx >= 0.6 && nx <= 0.76 && r > 145 && g > 42 && r > b * 2.2) {
+            brightnessMult = 1.22;
+            satBoost = 1.3;
+            specLift = lum > 0.55 ? 0.14 : 0.04;
+          } else if (r > 95 && r > b * 1.65 && g < r * 0.65) {
+            // Weathered burnt-rust segmented canister panels
             brightnessMult = 1.06;
+            satBoost = 1.2;
+            specLift = ny < 0.42 && lum > 0.38 ? 0.1 : 0;
+          } else if ((nx > 0.72 && ny < 0.52 && lum > 0.26) || (ny < 0.42 && lum > 0.34)) {
+            // Crisp dark-steel nose cone & machined locking ring specular
+            brightnessMult = 1.08;
             satBoost = 1.04;
             specLift = 0.14;
           }
         } else if (shellType === 'ap') {
-          // Vivid electric cyan energy collar & fins (saturated, never washed to ice-white)
-          if (b > 120 && g > 120 && b > r * 1.12) {
-            brightnessMult = 1.08;
-            satBoost = 1.24;
-            specLift = lum > 0.76 ? 0.12 : 0.02;
-          } else if (nx > 0.64 && lum > 0.36) {
-            // Sharp metallic silver needle tip
-            brightnessMult = 1.1;
-            satBoost = 1.05;
-            specLift = ny < 0.48 ? 0.18 : 0.06;
-          } else if (ny < 0.42 && lum > 0.4) {
-            // Crisp upper barrel metallic ridge
-            brightnessMult = 1.04;
+          // Vivid electric-blue cyan accelerator collar & tail fin trim (nx ~0.04..0.40)
+          if (b > 105 && g > 95 && b > r * 1.35) {
+            brightnessMult = 1.24;
+            satBoost = 1.34;
+            specLift = lum > 0.65 ? 0.14 : 0.04;
+          } else if (nx > 0.62 && lum > 0.32) {
+            // Sharp brushed tungsten-steel needle penetrator tip
+            brightnessMult = 1.12;
             satBoost = 1.04;
-            specLift = 0.1;
+            specLift = ny < 0.5 ? 0.2 : 0.08;
+          } else if (ny < 0.44 && lum > 0.34) {
+            // Crisp upper sabot body metallic highlight
+            brightnessMult = 1.06;
+            satBoost = 1.04;
+            specLift = 0.12;
           }
         } else if (shellType === 'flare') {
-          // Vivid burning crimson-red nose flame & red hazard bands
-          if (nx >= 0.72 && r > 150) {
-            brightnessMult = 1.2;
+          // Vivid burning crimson-red magnesium ignition tip (nx >= 0.84) & red hazard stripes
+          if (nx >= 0.84 && r > 115 && r > g * 1.5) {
+            brightnessMult = 1.26;
+            satBoost = 1.32;
+            specLift = lum > 0.55 ? 0.18 : 0.06;
+          } else if (r > 95 && r > g * 1.55 && r > b * 1.55) {
+            brightnessMult = 1.16;
             satBoost = 1.28;
-            specLift = lum > 0.72 ? 0.16 : 0.04;
-          } else if (r > 130 && r > g * 1.45 && r > b * 1.45) {
-            brightnessMult = 1.1;
-            satBoost = 1.24;
             specLift = 0.04;
-          } else if (ny < 0.4 && lum > 0.36) {
+          } else if (ny < 0.44 && lum > 0.32) {
+            // Ribbed dark gunmetal canister highlight
+            brightnessMult = 1.08;
+            satBoost = 1.04;
+            specLift = 0.14;
+          }
+        } else {
+          // Acid: glowing pressurized acid-green sight-glass chamber & nose vents + crisp yellow hazard collar
+          if (g > 110 && g > r * 1.05 && g > b * 1.5) {
+            brightnessMult = 1.18;
+            satBoost = 1.32;
+            specLift = lum > 0.68 && chroma < 0.42 ? 0.12 : 0.02;
+          } else if (r > 130 && g > 105 && b < 75) {
+            // Crisp yellow-black hazard stripe collar
+            brightnessMult = 1.08;
+            satBoost = 1.2;
+            specLift = lum > 0.65 ? 0.08 : 0;
+          } else if (ny < 0.42 && lum > 0.34) {
+            // Riveted gunmetal & brass cage specular
             brightnessMult = 1.06;
             satBoost = 1.05;
             specLift = 0.12;
-          }
-        } else {
-          // Acid: keep rich, saturated toxic neon-green canister & chartreuse tip (no white washout)
-          if (g > 135 && g > r * 1.02 && g > b * 1.2) {
-            brightnessMult = 1.04;
-            satBoost = 1.28;
-            // Only preserve tight specular sheen on the glass reflection bar itself
-            specLift = lum > 0.78 && chroma < 0.38 ? 0.12 : 0;
-          } else if (lum > 0.45 && r > 135 && g > 105) {
-            // Rich hazard yellow stripes & brass rim
-            brightnessMult = 1.02;
-            satBoost = 1.18;
-            specLift = lum > 0.7 ? 0.08 : 0;
-          } else if (ny < 0.38 && lum > 0.38) {
-            // Crisp upper rim highlight
-            brightnessMult = 1.04;
-            satBoost = 1.06;
-            specLift = 0.1;
           }
         }
 

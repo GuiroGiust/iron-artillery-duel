@@ -73,8 +73,8 @@ export interface AudioSettings {
 }
 
 export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
-  bgmVolume: 0.5,
-  sfxVolume: 1.0,
+  bgmVolume: 0.8,
+  sfxVolume: 0.5,
 };
 
 const AUDIO_SETTINGS_KEY = 'iron_duel_audio_settings';

@@ -937,8 +937,8 @@ export function renderCustomizedShellCanvas(
       const g = data[idx + 1];
       const b = data[idx + 2];
 
-      // Vivid orange-amber nose band (nx ~0.68..0.85)
-      if (nx >= 0.64 && nx <= 0.87 && r > 130 && g > 50 && r > b * 1.45) {
+      // Vivid golden-amber warhead band (nx ~0.62..0.80)
+      if (nx >= 0.62 && nx <= 0.8 && r > 130 && g > 65 && r > b * 1.65) {
         const [, , l] = rgbToHsl(r, g, b);
         const lFactor = l / 0.52;
         const outL = Math.max(0.18, Math.min(0.92, targetL * (0.4 + 0.6 * lFactor)));
@@ -946,8 +946,8 @@ export function renderCustomizedShellCanvas(
         data[idx] = out.r;
         data[idx + 1] = out.g;
         data[idx + 2] = out.b;
-      } else if (nx >= 0.11 && nx <= 0.2 && r > 110 && g > 55 && r > b * 1.35) {
-        // Subtle accent tint on the copper driving band near base
+      } else if (nx >= 0.12 && nx <= 0.24 && r > 105 && g > 62 && r > b * 1.35) {
+        // Subtle accent tint on the copper driving band near rear
         const mix = 0.45;
         data[idx] = Math.round(r * (1 - mix) + targetRgb.r * mix);
         data[idx + 1] = Math.round(g * (1 - mix) + targetRgb.g * mix);

@@ -12,6 +12,7 @@ import {
 import { WEAPONS } from './weapons';
 
 export const WORLD_W = 2048;
+export const CAMPAIGN_M1_WORLD_W = 4096;
 export const WORLD_H = 1024;
 export const BEDROCK_Y = 946;
 export const GRAVITY = 520;
@@ -31,6 +32,7 @@ export const MAP_VARIANTS: MapVariantInfo[] = [
 ];
 
 export function getMapVariantName(id: MapVariantId): string {
+  if (id === 'campaign_m1') return 'BREACH THE PERIMETER';
   return MAP_VARIANTS.find((v) => v.id === id)?.name ?? 'SCRAP CANYON';
 }
 
@@ -92,11 +94,12 @@ const SPAWN_TUNNEL_CLEARANCE = 58;
 
 const CHUNK_W = 256;
 const CHUNK_H = 1024;
-const CHUNK_COLS = WORLD_W / CHUNK_W; // 8
 const CHUNK_ROWS = WORLD_H / CHUNK_H; // 1
 
 export class DestructibleTerrain {
   private scene: Phaser.Scene;
+  private worldW = WORLD_W;
+  private chunkCols = WORLD_W / CHUNK_W; // 8 for duel, 16 for campaign_m1
   private mask: Uint8Array;
   private masterCanvas!: HTMLCanvasElement;
   private masterCtx!: CanvasRenderingContext2D;
@@ -104,7 +107,7 @@ export class DestructibleTerrain {
   private terrainPixels!: Uint8ClampedArray;
   private chunkTextures: Phaser.Textures.CanvasTexture[] = [];
   private chunkSprites: Phaser.GameObjects.Image[] = [];
-  private tunnelBgGfx?: Phaser.GameObjects.Graphics;
+  private tunnelBgGfx?: Phaser.GameObjects.Container;
   private initialHeights: Float32Array;
   private towers: TowerSpec[] = [];
   private armoredBlocks: ArmoredBlockSpec[] = [];
@@ -115,6 +118,7 @@ export class DestructibleTerrain {
   private containerSpecs: ContainerSpec[] = [];
   private playerSpawnX = 327;
   private enemySpawnX = 1721;
+  private enemySpawnXs: number[] = [1721];
   private variantId: MapVariantId = 'scrap_canyon';
   private seedOffset = 0;
   private tilePixels: Uint8ClampedArray | null = null;
@@ -151,10 +155,10 @@ export class DestructibleTerrain {
 
   constructor(scene: Phaser.Scene) {
     this.scene = scene;
-    this.mask = new Uint8Array(WORLD_W * WORLD_H);
-    this.initialHeights = new Float32Array(WORLD_W);
+    this.mask = new Uint8Array(this.worldW * WORLD_H);
+    this.initialHeights = new Float32Array(this.worldW);
     this.masterCanvas = document.createElement('canvas');
-    this.masterCanvas.width = WORLD_W;
+    this.masterCanvas.width = this.worldW;
     this.masterCanvas.height = WORLD_H;
     this.masterCtx = this.masterCanvas.getContext('2d', { willReadFrequently: true })!;
   }
@@ -203,8 +207,8 @@ export class DestructibleTerrain {
       const cy0 = row * CHUNK_H;
       const cy1 = cy0 + CHUNK_H;
       const rowVis = cy1 >= vt && cy0 <= vb;
-      for (let col = 0; col < CHUNK_COLS; col++) {
-        const idx = row * CHUNK_COLS + col;
+      for (let col = 0; col < this.chunkCols; col++) {
+        const idx = row * this.chunkCols + col;
         const spr = this.chunkSprites[idx];
         if (!spr) continue;
         if (!rowVis) {
@@ -221,9 +225,26 @@ export class DestructibleTerrain {
     }
   }
 
+  private clampTextureEdge(tex: Phaser.Textures.CanvasTexture | undefined): void {
+    if (!tex) return;
+    const src = tex.source?.[0];
+    const glTex = src?.glTexture;
+    if (!glTex) return;
+    const renderer = this.scene.game.renderer as Phaser.Renderer.WebGL.WebGLRenderer | undefined;
+    const gl = renderer?.gl;
+    if (!gl) return;
+    glTex.wrapS = gl.CLAMP_TO_EDGE;
+    glTex.wrapT = gl.CLAMP_TO_EDGE;
+    if (glTex.webGLTexture) {
+      gl.bindTexture(gl.TEXTURE_2D, glTex.webGLTexture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+  }
+
   private syncDirtyRectToChunks(x0: number, y0: number, x1: number, y1: number): void {
     const c0 = Math.max(0, Math.floor(x0 / CHUNK_W));
-    const c1 = Math.min(CHUNK_COLS - 1, Math.floor(x1 / CHUNK_W));
+    const c1 = Math.min(this.chunkCols - 1, Math.floor(x1 / CHUNK_W));
     const r0 = Math.max(0, Math.floor(y0 / CHUNK_H));
     const r1 = Math.min(CHUNK_ROWS - 1, Math.floor(y1 / CHUNK_H));
 
@@ -241,11 +262,12 @@ export class DestructibleTerrain {
         const iw = ix1 - ix0 + 1;
         if (iw <= 0) continue;
 
-        const tex = this.chunkTextures[row * CHUNK_COLS + col];
+        const tex = this.chunkTextures[row * this.chunkCols + col];
         if (!tex) continue;
         const cctx = tex.getContext();
         cctx.putImageData(this.terrainImageData, -chunkX, -chunkY, ix0, iy0, iw, ih);
         tex.refresh();
+        this.clampTextureEdge(tex);
       }
     }
   }
@@ -253,21 +275,38 @@ export class DestructibleTerrain {
   public build(
     seedOffset = 0,
     variantOverride?: MapVariantId,
-  ): { terrainSprite: Phaser.GameObjects.Image; tunnelBg: Phaser.GameObjects.Graphics } {
+  ): { terrainSprite: Phaser.GameObjects.Image; tunnelBg: Phaser.GameObjects.Container } {
     this.seedOffset = seedOffset;
     this.variantId = variantOverride ?? MAP_VARIANTS[Math.abs(seedOffset) % MAP_VARIANTS.length].id;
+
+    const targetW = this.variantId === 'campaign_m1' ? CAMPAIGN_M1_WORLD_W : WORLD_W;
+    if (this.worldW !== targetW) {
+      this.worldW = targetW;
+      this.chunkCols = this.worldW / CHUNK_W;
+      this.mask = new Uint8Array(this.worldW * WORLD_H);
+      this.initialHeights = new Float32Array(this.worldW);
+      this.masterCanvas.width = this.worldW;
+      this.masterCanvas.height = WORLD_H;
+      if (this.undergroundCanvas) {
+        this.undergroundCanvas.width = this.worldW;
+        this.undergroundCanvas.height = WORLD_H;
+      }
+      this.undergroundPixels = null;
+    }
+
     this.generateLayout(seedOffset, this.variantId);
     this.populateMaskFromLayout();
 
-    // Ensure 16 power-of-two 256x512 chunk CanvasTextures exist
+    // Ensure power-of-two 256x1024 chunk CanvasTextures exist (8 for duel, 16 for campaign)
     this.chunkTextures.length = 0;
     for (let row = 0; row < CHUNK_ROWS; row++) {
-      for (let col = 0; col < CHUNK_COLS; col++) {
-        const idx = row * CHUNK_COLS + col;
+      for (let col = 0; col < this.chunkCols; col++) {
+        const idx = row * this.chunkCols + col;
         const key = `destructible-terrain-c${idx}`;
         const tex = this.scene.textures.exists(key)
           ? (this.scene.textures.get(key) as Phaser.Textures.CanvasTexture)
           : this.scene.textures.createCanvas(key, CHUNK_W, CHUNK_H)!;
+        this.clampTextureEdge(tex);
         this.chunkTextures.push(tex);
       }
     }
@@ -282,8 +321,8 @@ export class DestructibleTerrain {
     this.chunkSprites.length = 0;
 
     for (let row = 0; row < CHUNK_ROWS; row++) {
-      for (let col = 0; col < CHUNK_COLS; col++) {
-        const idx = row * CHUNK_COLS + col;
+      for (let col = 0; col < this.chunkCols; col++) {
+        const idx = row * this.chunkCols + col;
         const spr = this.scene.add
           .image(col * CHUNK_W, row * CHUNK_H, `destructible-terrain-c${idx}`)
           .setOrigin(0, 0)
@@ -296,6 +335,10 @@ export class DestructibleTerrain {
       terrainSprite: this.chunkSprites[0],
       tunnelBg: this.tunnelBgGfx!,
     };
+  }
+
+  public getWorldWidth(): number {
+    return this.worldW;
   }
 
   public getMapVariant(): MapVariantId {
@@ -312,6 +355,10 @@ export class DestructibleTerrain {
 
   public getEnemySpawnX(): number {
     return this.enemySpawnX;
+  }
+
+  public getEnemySpawnXs(): number[] {
+    return this.enemySpawnXs;
   }
 
   public getBarrelSpots(): { x: number; startY: number }[] {
@@ -350,22 +397,28 @@ export class DestructibleTerrain {
     this.supportSpecs = [];
     this.containerSpecs = [];
 
-    if (variant === 'twin_gantries') {
+    if (variant === 'campaign_m1') {
+      this.buildCampaignMission1(seedOffset);
+    } else if (variant === 'twin_gantries') {
       this.buildTwinGantries(seedOffset);
+      this.enemySpawnXs = [this.enemySpawnX];
     } else if (variant === 'armored_citadel') {
       this.buildArmoredCitadel(seedOffset);
+      this.enemySpawnXs = [this.enemySpawnX];
     } else if (variant === 'sunken_depot') {
       this.buildSunkenDepot(seedOffset);
+      this.enemySpawnXs = [this.enemySpawnX];
     } else {
       this.buildScrapCanyon(seedOffset);
+      this.enemySpawnXs = [this.enemySpawnX];
     }
   }
 
   private initRollingGround(baseY: number, seedOffset: number, amp1 = 22, amp2 = 12): void {
     const p1 = 0.7 + seedOffset * 1.13;
     const p2 = 1.9 + seedOffset * 0.71;
-    for (let x = 0; x < WORLD_W; x++) {
-      const nx = x / WORLD_W;
+    for (let x = 0; x < this.worldW; x++) {
+      const nx = x / this.worldW;
       const h =
         baseY -
         Math.sin(nx * Math.PI * 2.0 + p1) * amp1 -
@@ -916,10 +969,159 @@ export class DestructibleTerrain {
     ];
   }
 
+  private buildCampaignMission1(seedOffset: number): void {
+    // 4096px wide tactical campaign map:
+    // [0..1340] Player staging zone -> [1360..1520] Breachable Perimeter Wall ->
+    // [1600] Enemy Territory Boundary -> [1600..3660] Defended Sector (2 enemy tanks + tunnels) ->
+    // [3680..3940] Extraction / Objective Zone
+    this.initRollingGround(692, seedOffset, 18, 8);
+
+    // 1. Player staging area (left)
+    this.flattenGroundSpan(90, 440, 688, 52);
+    this.playerSpawnX = 280;
+
+    // Friendly staging overpass tunnel
+    const startTunX0 = 560;
+    const startTunX1 = 730;
+    const startFloor = 688;
+    this.flattenGroundSpan(startTunX0 - 60, startTunX1 + 60, startFloor, 40);
+
+    // Approach courtyard before the perimeter wall
+    this.flattenGroundSpan(820, 1260, 704, 42);
+
+    // 2. Breachable Perimeter Wall pad (x = 1320..1560)
+    const wallX = 1420;
+    const wallFloor = 700;
+    this.flattenGroundSpan(1290, 1590, wallFloor, 36);
+
+    // 3. Enemy territory entry + short overpass tunnel (x = 1860..2040)
+    // Gentle ramps allow driving through the tunnel (hidden underground) or fighting near/over it
+    const shortTunX0 = 1860;
+    const shortTunX1 = 2040;
+    const shortFloor = 696;
+    this.flattenGroundSpan(1610, 2140, shortFloor, 44);
+
+    // Forward defense courtyard + Defender 1 raised terrace
+    this.flattenGroundSpan(2180, 2340, 706, 28);
+    this.flattenGroundSpan(2390, 2610, 672, 38);
+
+    // Mid-sector bunker tunnel (x = 2780..3080)
+    const midTunX0 = 2780;
+    const midTunX1 = 3080;
+    const midFloor = 716;
+    const midRamp = 62;
+    this.carveGroundDipWithRamps(midTunX0, midTunX1, midFloor, midRamp);
+
+    // Defender 2 elevated garrison ridge
+    this.flattenGroundSpan(3270, 3560, 660, 44);
+
+    // 4. Designated Extraction / Objective Zone pad (far right)
+    this.flattenGroundSpan(3670, 3980, 676, 42);
+
+    this.enemySpawnXs = [2480, 3420];
+    this.enemySpawnX = this.enemySpawnXs[0];
+
+    this.tunnels = [
+      {
+        x0: startTunX0,
+        x1: startTunX1,
+        floorY: startFloor,
+        ceilingY: startFloor - 114,
+        archRise: 12,
+        roofTopY: startFloor - 166,
+        kind: 'overpass',
+        rampWidth: 0,
+      },
+      {
+        x0: shortTunX0,
+        x1: shortTunX1,
+        floorY: shortFloor,
+        ceilingY: shortFloor - 112,
+        archRise: 10,
+        roofTopY: shortFloor - 158,
+        kind: 'overpass',
+        rampWidth: 0,
+      },
+      {
+        x0: midTunX0,
+        x1: midTunX1,
+        floorY: midFloor,
+        ceilingY: midFloor - 118,
+        archRise: 12,
+        roofTopY: midFloor - 170,
+        kind: 'citadel',
+        rampWidth: midRamp,
+      },
+    ];
+
+    // Breachable Perimeter Wall built from existing collapsible barrier segments (3 levels)
+    this.barrier = {
+      x: wallX,
+      width: 112,
+      baseWidth: 132,
+      baseY: wallFloor,
+      topY: 460,
+      levels: 3,
+    };
+
+    this.towers = [
+      {
+        x: Math.round((startTunX0 + startTunX1) * 0.5),
+        width: 62,
+        baseY: this.tunnels[0].roofTopY,
+        height: 175,
+        style: 'smokestack',
+      },
+      {
+        x: Math.round((midTunX0 + midTunX1) * 0.5),
+        width: 78,
+        baseY: this.tunnels[2].roofTopY,
+        height: 205,
+        style: 'gantry',
+      },
+    ];
+
+    // Collapsible trestle supports in courtyards
+    this.supportSpecs = [
+      { x: 1030, tier: 0, width: 96, height: 58 },
+      { x: 2260, tier: 0, width: 96, height: 58 },
+      { x: 2850, tier: 0, width: 88, height: 50, startY: 220 },
+      { x: 3010, tier: 0, width: 88, height: 50, startY: 220 },
+    ];
+
+    // Containers forming approach cover, wall reinforcements, and enemy barricades
+    this.containerSpecs = [
+      { x: 1030, tier: 0, variant: 'rust' },
+      { x: 1538, tier: 0, variant: 'slate' },
+      { x: 2260, tier: 0, variant: 'slate' },
+      { x: 2850, tier: 0, variant: 'rust', startY: 220 },
+      { x: 3010, tier: 0, variant: 'slate', startY: 220 },
+      { x: 3250, tier: 0, variant: 'rust' },
+    ];
+
+    // Armored fortification blocks flanking the breach wall + cap atop wall + defender shield
+    this.armoredBlocks = [
+      { x: wallX - 88, y: wallFloor, width: 46, height: 96, style: 'shield', tier: 0, startY: 500 },
+      { x: wallX, y: 460, width: 112, height: 28, style: 'cap', tier: 2, onBarrier: true },
+      { x: 3250, y: 660, width: 52, height: 64, style: 'bunker', tier: 1, startY: 420 },
+    ];
+
+    // Steel ricochet barrels placed along the route and cover tops
+    this.barrelSpots = [
+      { x: 1030, startY: 200 },
+      { x: 1538, startY: 200 },
+      { x: 1950, startY: 200 },
+      { x: 2260, startY: 200 },
+      { x: 2850, startY: 200 },
+      { x: 3010, startY: 200 },
+      { x: 3250, startY: 200 },
+    ];
+  }
+
   private flattenGroundSpan(x0: number, x1: number, targetY: number, feather = 48): void {
     const start = Math.max(0, Math.floor(x0));
-    const end = Math.min(WORLD_W - 1, Math.ceil(x1));
-    for (let x = Math.max(0, start - feather); x <= Math.min(WORLD_W - 1, end + feather); x++) {
+    const end = Math.min(this.worldW - 1, Math.ceil(x1));
+    for (let x = Math.max(0, start - feather); x <= Math.min(this.worldW - 1, end + feather); x++) {
       let t = 1;
       if (x < start) {
         t = (x - (start - feather)) / feather;
@@ -934,7 +1136,7 @@ export class DestructibleTerrain {
 
   private carveGroundDipWithRamps(x0: number, x1: number, floorY: number, rampW: number): void {
     const start = Math.max(0, Math.floor(x0 - rampW));
-    const end = Math.min(WORLD_W - 1, Math.ceil(x1 + rampW));
+    const end = Math.min(this.worldW - 1, Math.ceil(x1 + rampW));
     for (let x = start; x <= end; x++) {
       let t = 1;
       if (x < x0) {
@@ -990,13 +1192,13 @@ export class DestructibleTerrain {
     this.mask.fill(0);
 
     // 1. Base ground + bedrock
-    for (let x = 0; x < WORLD_W; x++) {
+    for (let x = 0; x < this.worldW; x++) {
       const topY = Math.floor(this.initialHeights[x]);
       for (let y = topY; y < BEDROCK_Y; y++) {
-        this.mask[y * WORLD_W + x] = 1;
+        this.mask[y * this.worldW + x] = 1;
       }
       for (let y = BEDROCK_Y; y < WORLD_H; y++) {
-        this.mask[y * WORLD_W + x] = 2; // Indestructible steel foundation
+        this.mask[y * this.worldW + x] = 2; // Indestructible steel foundation
       }
     }
 
@@ -1006,13 +1208,13 @@ export class DestructibleTerrain {
     const bSlotRight = Math.ceil(b.x + b.width * 0.5) + 1;
     for (const tun of this.tunnels) {
       const xStart = Math.max(0, Math.floor(tun.x0));
-      const xEnd = Math.min(WORLD_W - 1, Math.ceil(tun.x1));
+      const xEnd = Math.min(this.worldW - 1, Math.ceil(tun.x1));
       for (let x = xStart; x <= xEnd; x++) {
         if (x > bSlotLeft && x < bSlotRight) continue;
         const topY = Math.max(20, Math.floor(this.getTunnelRoofProfileY(tun, x)));
         const botY = Math.min(BEDROCK_Y - 1, Math.floor(this.getTunnelCeilingY(tun, x)));
         for (let y = topY; y <= botY; y++) {
-          this.mask[y * WORLD_W + x] = 1;
+          this.mask[y * this.worldW + x] = 1;
         }
       }
     }
@@ -1020,7 +1222,7 @@ export class DestructibleTerrain {
     // 3. Destructible side towers & tall multi-tier gantries
     for (const tw of this.towers) {
       const x0 = Math.max(0, Math.floor(tw.x - tw.width * 0.5));
-      const x1 = Math.min(WORLD_W - 1, Math.ceil(tw.x + tw.width * 0.5));
+      const x1 = Math.min(this.worldW - 1, Math.ceil(tw.x + tw.width * 0.5));
       const topY = Math.max(24, Math.floor(tw.baseY - tw.height));
       const botY = Math.min(BEDROCK_Y - 1, Math.ceil(tw.baseY + 8));
 
@@ -1043,7 +1245,7 @@ export class DestructibleTerrain {
         }
 
         for (let x = x0 + inset; x <= x1 - inset; x++) {
-          this.mask[y * WORLD_W + x] = 1;
+          this.mask[y * this.worldW + x] = 1;
         }
       }
     }
@@ -1062,263 +1264,83 @@ export class DestructibleTerrain {
 
   private buildUndergroundBackdrop(
     tileSrc: HTMLImageElement | HTMLCanvasElement | undefined,
-    pattern: CanvasPattern | null,
+    _pattern: CanvasPattern | null,
   ): HTMLCanvasElement {
     if (!this.undergroundCanvas) {
       this.undergroundCanvas = document.createElement('canvas');
-      this.undergroundCanvas.width = WORLD_W;
+      this.undergroundCanvas.width = this.worldW;
       this.undergroundCanvas.height = WORLD_H;
     }
     const uctx = this.undergroundCanvas.getContext('2d')!;
     const rand = this.createSeededRng(this.seedOffset + 17);
 
-    // 1. Rich warm-earth base
-    uctx.fillStyle = '#3d2a1e';
-    uctx.fillRect(0, 0, WORLD_W, WORLD_H);
+    // 1. Rich warm-umber earth base
+    uctx.fillStyle = '#36251a';
+    uctx.fillRect(0, 0, this.worldW, WORLD_H);
 
-    // 2. Break up repeating tile pattern using dual offset/flipped low-opacity passes
-    if (pattern) {
+    // 2. Render crisp 2D vector-illustrated seamless terrain_tile.png at 0.5x scale (512px tile)
+    //    via scaled CanvasPattern so tile boundaries wrap seamlessly with zero 1px edge seams.
+    if (tileSrc) {
+      const tileScale = 0.5;
+      const offsetX = Math.floor(rand() * 512);
+      const offsetY = 48 + Math.floor(rand() * 96);
+      const pat = uctx.createPattern(tileSrc, 'repeat');
       uctx.save();
-      uctx.globalAlpha = 0.48;
-      uctx.fillStyle = pattern;
-      uctx.fillRect(0, 380, WORLD_W, WORLD_H - 380);
-
-      // Second flipped/shifted pass cancels the diagonal motif repetition
-      uctx.translate(WORLD_W + 317, 173);
-      uctx.scale(-1, 1);
-      uctx.globalAlpha = 0.28;
-      uctx.fillRect(0, 200, WORLD_W + 400, WORLD_H - 200);
-      uctx.restore();
-    } else if (tileSrc) {
-      uctx.save();
-      uctx.globalAlpha = 0.45;
-      uctx.drawImage(tileSrc, 0, 380, WORLD_W, WORLD_H - 380);
+      uctx.imageSmoothingEnabled = true;
+      uctx.imageSmoothingQuality = 'high';
+      uctx.globalAlpha = 0.96;
+      if (pat) {
+        uctx.translate(-offsetX, 340 - offsetY);
+        uctx.scale(tileScale, tileScale);
+        uctx.fillStyle = pat;
+        uctx.fillRect(0, 0, (this.worldW + offsetX) / tileScale, (WORLD_H - 340 + offsetY) / tileScale);
+      } else {
+        for (let ty = 340 - offsetY; ty < WORLD_H; ty += 512) {
+          for (let tx = -offsetX; tx < this.worldW; tx += 512) {
+            uctx.drawImage(tileSrc, tx, ty, 512, 512);
+          }
+        }
+      }
       uctx.restore();
     }
 
-    // 3. Organic subsoil geological strata bands
-    const strataColors = [
-      'rgba(92, 56, 36, 0.30)',
-      'rgba(44, 31, 24, 0.36)',
-      'rgba(108, 69, 41, 0.24)',
-      'rgba(50, 44, 42, 0.32)',
-      'rgba(32, 23, 18, 0.40)',
-    ];
-    for (let s = 0; s < 5; s++) {
-      const baseY = 540 + s * 78 + (rand() - 0.5) * 26;
-      const thick = 48 + rand() * 54;
-      const phase = rand() * Math.PI * 2;
-      const freq = 0.0028 + rand() * 0.003;
-      uctx.beginPath();
-      uctx.moveTo(0, WORLD_H);
-      for (let x = 0; x <= WORLD_W; x += 32) {
-        const wy = baseY + Math.sin(x * freq + phase) * 22 + Math.cos(x * freq * 2.1 - phase) * 10;
-        uctx.lineTo(x, wy);
-      }
-      for (let x = WORLD_W; x >= 0; x -= 32) {
-        const wy = baseY + thick + Math.sin(x * freq + phase + 0.8) * 18;
-        uctx.lineTo(x, wy);
-      }
-      uctx.closePath();
-      uctx.fillStyle = strataColors[s % strataColors.length];
-      uctx.fill();
-    }
+    // 3. Subtle warm-umber atmospheric glaze & gentle organic mottling to balance bright clay bands
+    //    without blurring or muting the crisp 2D vector linework
+    uctx.fillStyle = 'rgba(34, 22, 14, 0.24)';
+    uctx.fillRect(0, 380, this.worldW, WORLD_H - 380);
 
-    // Irregular mottled soil patches to further break up periodicity
-    for (let p = 0; p < 44; p++) {
-      const px = rand() * WORLD_W;
-      const py = 540 + rand() * (BEDROCK_Y - 550);
-      const rx = 45 + rand() * 110;
-      const ry = 16 + rand() * 34;
-      const rot = (rand() - 0.5) * 0.45;
+    for (let p = 0; p < 18; p++) {
+      const px = rand() * this.worldW;
+      const py = 560 + rand() * (BEDROCK_Y - 580);
+      const rx = 90 + rand() * 150;
+      const ry = 22 + rand() * 44;
+      const rot = (rand() - 0.5) * 0.22;
       uctx.save();
       uctx.translate(px, py);
       uctx.rotate(rot);
       uctx.beginPath();
       uctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-      uctx.fillStyle = p % 2 === 0 ? 'rgba(84, 52, 33, 0.22)' : 'rgba(26, 18, 14, 0.26)';
+      uctx.fillStyle = p % 2 === 0 ? 'rgba(68, 40, 22, 0.14)' : 'rgba(18, 13, 10, 0.16)';
       uctx.fill();
       uctx.restore();
     }
 
-    // 4. Larger buried rock formations & stone slabs
-    const rockCount = 24;
-    for (let i = 0; i < rockCount; i++) {
-      const rx = 55 + (i / rockCount) * (WORLD_W - 110) + (rand() - 0.5) * 68;
-      const ry = 736 + rand() * (BEDROCK_Y - 768);
-      const rw = 32 + rand() * 54;
-      const rh = 18 + rand() * 30;
-      const rot = (rand() - 0.5) * 0.55;
-      const verts = 6 + Math.floor(rand() * 3);
-
-      const pts: { x: number; y: number }[] = [];
-      for (let v = 0; v < verts; v++) {
-        const ang = (v / verts) * Math.PI * 2;
-        const radScale = 0.72 + rand() * 0.36;
-        pts.push({
-          x: Math.cos(ang) * rw * radScale,
-          y: Math.sin(ang) * rh * radScale,
-        });
-      }
-
-      uctx.save();
-      uctx.translate(rx, ry);
-      uctx.rotate(rot);
-      uctx.globalAlpha = 0.84;
-
-      // Recessed soil shadow behind rock
-      uctx.beginPath();
-      pts.forEach((pt, idx) => (idx === 0 ? uctx.moveTo(pt.x + 2, pt.y + 4) : uctx.lineTo(pt.x + 2, pt.y + 4)));
-      uctx.closePath();
-      uctx.fillStyle = 'rgba(14, 10, 8, 0.45)';
-      uctx.fill();
-
-      // Main rock body
-      uctx.beginPath();
-      pts.forEach((pt, idx) => (idx === 0 ? uctx.moveTo(pt.x, pt.y) : uctx.lineTo(pt.x, pt.y)));
-      uctx.closePath();
-      const tone = i % 3;
-      uctx.fillStyle = tone === 0 ? '#49413b' : tone === 1 ? '#3e3a38' : '#52453b';
-      uctx.fill();
-
-      // Upper facet highlight & lower shadow facet clipped inside rock
-      uctx.save();
-      uctx.clip();
-      uctx.fillStyle = 'rgba(156, 138, 120, 0.19)';
-      uctx.beginPath();
-      uctx.moveTo(-rw * 1.2, -rh * 1.2);
-      uctx.lineTo(rw * 1.2, -rh * 1.2);
-      uctx.lineTo(rw * 0.35, -rh * 0.05);
-      uctx.lineTo(-rw * 0.8, rh * 0.25);
-      uctx.closePath();
-      uctx.fill();
-
-      uctx.fillStyle = 'rgba(16, 12, 10, 0.30)';
-      uctx.beginPath();
-      uctx.moveTo(-rw * 1.1, rh * 0.25);
-      uctx.lineTo(rw * 1.2, -rh * 0.1);
-      uctx.lineTo(rw * 1.2, rh * 1.2);
-      uctx.lineTo(-rw * 1.1, rh * 1.2);
-      uctx.closePath();
-      uctx.fill();
-
-      // Rock fracture line
-      uctx.strokeStyle = 'rgba(22, 17, 14, 0.45)';
-      uctx.lineWidth = 1.4;
-      uctx.beginPath();
-      uctx.moveTo(-rw * 0.35, -rh * 0.18);
-      uctx.lineTo(rw * 0.05, rh * 0.08);
-      uctx.lineTo(rw * 0.38, -rh * 0.05);
-      uctx.stroke();
-      uctx.restore();
-
-      uctx.strokeStyle = 'rgba(22, 16, 13, 0.52)';
-      uctx.lineWidth = 1.8;
-      uctx.stroke();
-      uctx.restore();
-    }
-
-    // 5. Buried industrial pipes & rusted steel scrap beams
-    const pipeCount = 9;
-    for (let i = 0; i < pipeCount; i++) {
-      const px = 95 + (i / pipeCount) * (WORLD_W - 190) + (rand() - 0.5) * 65;
-      const py = 752 + rand() * (BEDROCK_Y - 782);
-      const len = 84 + rand() * 114;
-      const diam = 13 + rand() * 10;
-      const angle = (rand() - 0.5) * 0.26;
-
-      uctx.save();
-      uctx.translate(px, py);
-      uctx.rotate(angle);
-      uctx.globalAlpha = 0.82;
-
-      // Soil embed shadow
-      uctx.fillStyle = 'rgba(12, 9, 7, 0.5)';
-      uctx.fillRect(-len * 0.5 - 3, -diam * 0.5 + 3, len + 6, diam + 4);
-
-      // Pipe cylinder shading
-      const pGrad = uctx.createLinearGradient(0, -diam * 0.5, 0, diam * 0.5);
-      if (i % 2 === 0) {
-        pGrad.addColorStop(0, '#6e7378');
-        pGrad.addColorStop(0.28, '#51565c');
-        pGrad.addColorStop(0.75, '#313438');
-        pGrad.addColorStop(1, '#1d1e20');
-      } else {
-        pGrad.addColorStop(0, '#7d5238');
-        pGrad.addColorStop(0.28, '#5f3d29');
-        pGrad.addColorStop(0.75, '#3a261b');
-        pGrad.addColorStop(1, '#201510');
-      }
-      uctx.fillStyle = pGrad;
-      uctx.fillRect(-len * 0.5, -diam * 0.5, len, diam);
-      uctx.strokeStyle = 'rgba(20, 15, 12, 0.55)';
-      uctx.lineWidth = 1.6;
-      uctx.strokeRect(-len * 0.5, -diam * 0.5, len, diam);
-
-      // Flange collars along pipe
-      for (const fx of [-len * 0.45, 0, len * 0.42]) {
-        uctx.fillStyle = '#4a433f';
-        uctx.fillRect(fx - 4, -diam * 0.66, 8, diam * 1.32);
-        uctx.strokeRect(fx - 4, -diam * 0.66, 8, diam * 1.32);
-      }
-
-      // Dirt occlusion overlapping pipe ends so it looks buried in soil
-      uctx.fillStyle = 'rgba(46, 31, 22, 0.82)';
-      uctx.beginPath();
-      uctx.ellipse(-len * 0.46, 0, 16, diam * 0.85, 0, 0, Math.PI * 2);
-      uctx.ellipse(len * 0.46, 2, 18, diam * 0.85, 0, 0, Math.PI * 2);
-      uctx.fill();
-
-      uctx.restore();
-    }
-
-    // Half-buried rusted gears & scrap plates in lower earth pockets
-    for (let i = 0; i < 6; i++) {
-      const gx = 130 + (i / 6) * (WORLD_W - 260) + (rand() - 0.5) * 90;
-      const gy = 780 + rand() * (BEDROCK_Y - 815);
-      const rad = 20 + rand() * 16;
-      uctx.save();
-      uctx.translate(gx, gy);
-      uctx.rotate(rand() * Math.PI);
-      uctx.globalAlpha = 0.72;
-      uctx.fillStyle = 'rgba(56, 48, 44, 0.75)';
-      uctx.strokeStyle = 'rgba(20, 15, 12, 0.5)';
-      uctx.lineWidth = 1.6;
-      const teeth = 10;
-      uctx.beginPath();
-      for (let t = 0; t < teeth * 2; t++) {
-        const a = (t / (teeth * 2)) * Math.PI * 2;
-        const r = t % 2 === 0 ? rad : rad * 0.78;
-        if (t === 0) uctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
-        else uctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
-      }
-      uctx.closePath();
-      uctx.fill();
-      uctx.stroke();
-      uctx.beginPath();
-      uctx.arc(0, 0, rad * 0.34, 0, Math.PI * 2);
-      uctx.fillStyle = '#2d2119';
-      uctx.fill();
-      uctx.stroke();
-      uctx.restore();
-    }
-
-    // 6. Subtle vertical depth gradient shading toward the bottom of the screen
+    // 4. Preserve the dark vertical depth vignette shading toward the bedrock floor
     const depthGrad = uctx.createLinearGradient(0, 560, 0, BEDROCK_Y);
     depthGrad.addColorStop(0, 'rgba(42, 27, 18, 0.06)');
     depthGrad.addColorStop(0.45, 'rgba(22, 15, 11, 0.28)');
-    depthGrad.addColorStop(0.8, 'rgba(13, 10, 10, 0.54)');
-    depthGrad.addColorStop(1, 'rgba(7, 6, 7, 0.76)');
+    depthGrad.addColorStop(0.8, 'rgba(13, 10, 10, 0.56)');
+    depthGrad.addColorStop(1, 'rgba(7, 6, 7, 0.78)');
     uctx.fillStyle = depthGrad;
-    uctx.fillRect(0, 560, WORLD_W, BEDROCK_Y - 560);
+    uctx.fillRect(0, 560, this.worldW, BEDROCK_Y - 560);
 
-    this.undergroundPixels = uctx.getImageData(0, 0, WORLD_W, WORLD_H).data;
+    this.undergroundPixels = uctx.getImageData(0, 0, this.worldW, WORLD_H).data;
     return this.undergroundCanvas;
   }
 
   private renderInitialCanvas(): void {
     const ctx = this.masterCtx;
-    ctx.clearRect(0, 0, WORLD_W, WORLD_H);
+    ctx.clearRect(0, 0, this.worldW, WORLD_H);
 
     const tileTex = this.scene.textures.get('terrain-tile');
     const tileSrc = tileTex?.getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined;
@@ -1346,11 +1368,11 @@ export class DestructibleTerrain {
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(0, WORLD_H);
-    for (let x = 0; x < WORLD_W; x += 2) {
+    for (let x = 0; x < this.worldW; x += 2) {
       ctx.lineTo(x, this.initialHeights[x]);
     }
-    ctx.lineTo(WORLD_W - 1, this.initialHeights[WORLD_W - 1]);
-    ctx.lineTo(WORLD_W, WORLD_H);
+    ctx.lineTo(this.worldW - 1, this.initialHeights[this.worldW - 1]);
+    ctx.lineTo(this.worldW, WORLD_H);
     ctx.closePath();
     ctx.clip();
 
@@ -1359,7 +1381,7 @@ export class DestructibleTerrain {
     // Rusted top crust bevel
     ctx.beginPath();
     ctx.moveTo(0, this.initialHeights[0] + 8);
-    for (let x = 0; x < WORLD_W; x += 4) {
+    for (let x = 0; x < this.worldW; x += 4) {
       ctx.lineTo(x, this.initialHeights[x] + 8);
     }
     ctx.lineWidth = 14;
@@ -1369,7 +1391,7 @@ export class DestructibleTerrain {
     // Crisp 2-pixel warm sunlit rim highlight along top terrain edge
     ctx.beginPath();
     ctx.moveTo(0, this.initialHeights[0] + 1.9);
-    for (let x = 0; x < WORLD_W; x += 2) {
+    for (let x = 0; x < this.worldW; x += 2) {
       ctx.lineTo(x, this.initialHeights[x] + 1.9);
     }
     ctx.lineWidth = 2.0;
@@ -1380,7 +1402,7 @@ export class DestructibleTerrain {
     // Base ground subtle dark 2D vector outline
     ctx.beginPath();
     ctx.moveTo(0, this.initialHeights[0]);
-    for (let x = 0; x < WORLD_W; x += 2) {
+    for (let x = 0; x < this.worldW; x += 2) {
       ctx.lineTo(x, this.initialHeights[x]);
     }
     ctx.lineWidth = 1.6;
@@ -1399,20 +1421,20 @@ export class DestructibleTerrain {
 
     // 4. Indestructible steel foundation strip at BEDROCK_Y
     ctx.fillStyle = '#25292e';
-    ctx.fillRect(0, BEDROCK_Y, WORLD_W, WORLD_H - BEDROCK_Y);
+    ctx.fillRect(0, BEDROCK_Y, this.worldW, WORLD_H - BEDROCK_Y);
 
     ctx.fillStyle = '#181a1d';
-    ctx.fillRect(0, BEDROCK_Y + 16, WORLD_W, WORLD_H - BEDROCK_Y - 16);
+    ctx.fillRect(0, BEDROCK_Y + 16, this.worldW, WORLD_H - BEDROCK_Y - 16);
 
     // Hazard stripe band along bedrock rim
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, BEDROCK_Y + 5, WORLD_W, 11);
+    ctx.rect(0, BEDROCK_Y + 5, this.worldW, 11);
     ctx.clip();
     ctx.fillStyle = '#c47d1b';
-    ctx.fillRect(0, BEDROCK_Y + 5, WORLD_W, 11);
+    ctx.fillRect(0, BEDROCK_Y + 5, this.worldW, 11);
     ctx.fillStyle = '#221f1c';
-    for (let x = -24; x < WORLD_W + 24; x += 28) {
+    for (let x = -24; x < this.worldW + 24; x += 28) {
       ctx.beginPath();
       ctx.moveTo(x, BEDROCK_Y + 16);
       ctx.lineTo(x + 12, BEDROCK_Y + 5);
@@ -1425,28 +1447,29 @@ export class DestructibleTerrain {
 
     // Crisp brushed-steel top-edge highlight on metal floor
     ctx.fillStyle = '#b4c0cc';
-    ctx.fillRect(0, BEDROCK_Y + 2, WORLD_W, 2);
+    ctx.fillRect(0, BEDROCK_Y + 2, this.worldW, 2);
     ctx.fillStyle = '#6c7782';
-    ctx.fillRect(0, BEDROCK_Y + 4, WORLD_W, 1);
+    ctx.fillRect(0, BEDROCK_Y + 4, this.worldW, 1);
 
     ctx.fillStyle = '#201915';
-    ctx.fillRect(0, BEDROCK_Y, WORLD_W, 1.5);
+    ctx.fillRect(0, BEDROCK_Y, this.worldW, 1.5);
 
     // Capture persistent CPU pixel mirror once so cratering & smoothing never call getImageData()
-    this.terrainImageData = ctx.getImageData(0, 0, WORLD_W, WORLD_H);
+    this.terrainImageData = ctx.getImageData(0, 0, this.worldW, WORLD_H);
     this.terrainPixels = this.terrainImageData.data;
 
-    // Populate all 16 chunks from masterCanvas
+    // Populate all 8 chunks from masterCanvas
     for (let row = 0; row < CHUNK_ROWS; row++) {
       const sy = row * CHUNK_H;
-      for (let col = 0; col < CHUNK_COLS; col++) {
+      for (let col = 0; col < this.chunkCols; col++) {
         const sx = col * CHUNK_W;
-        const tex = this.chunkTextures[row * CHUNK_COLS + col];
+        const tex = this.chunkTextures[row * this.chunkCols + col];
         if (!tex) continue;
         const cctx = tex.getContext();
         cctx.clearRect(0, 0, CHUNK_W, CHUNK_H);
         cctx.drawImage(this.masterCanvas, sx, sy, CHUNK_W, CHUNK_H, 0, 0, CHUNK_W, CHUNK_H);
         tex.refresh();
+        this.clampTextureEdge(tex);
       }
     }
   }
@@ -1500,21 +1523,32 @@ export class DestructibleTerrain {
     ctx.clip();
 
     if (tun.kind === 'overpass') {
-      // Clean flat 2D riveted steel bridge girder body matching container/support palette
-      ctx.fillStyle = '#4c4641';
-      ctx.fillRect(spanX0, tun.roofTopY - 6, spanX1 - spanX0, tun.ceilingY - tun.roofTopY + 18);
+      const spanW = spanX1 - spanX0;
+      const spanH = tun.ceilingY - tun.roofTopY + 4;
+      const overpassTex = this.scene.textures.exists('tunnel-overpass')
+        ? (this.scene.textures.get('tunnel-overpass').getSourceImage() as
+            | HTMLImageElement
+            | HTMLCanvasElement
+            | undefined)
+        : undefined;
 
-      // Subtle horizontal weathering plate band
-      ctx.fillStyle = 'rgba(138, 78, 40, 0.22)';
-      ctx.fillRect(spanX0, tun.roofTopY + 14, spanX1 - spanX0, 18);
+      // Rich dark weathered umber-brown base matching dark brown side towers so no corner gaps appear
+      ctx.fillStyle = '#5a361d';
+      ctx.fillRect(spanX0, tun.roofTopY - 6, spanW, spanH + 16);
 
-      // Top rusted steel deck flange
-      ctx.fillStyle = '#6f4e37';
-      ctx.fillRect(spanX0, tun.roofTopY, spanX1 - spanX0, 11);
-      ctx.fillStyle = '#201915';
-      ctx.fillRect(spanX0, tun.roofTopY + 11, spanX1 - spanX0, 1);
+      if (overpassTex) {
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(overpassTex, spanX0 - 2, tun.roofTopY - 1, spanW + 4, spanH + 2);
+        ctx.restore();
+      } else {
+        // Fallback matching dark brown side tower palette
+        ctx.fillStyle = '#5c4f44';
+        ctx.fillRect(spanX0, tun.roofTopY, spanW, 10);
+      }
 
-      // Crisp 2-pixel warm top-edge rim highlight (inside top rim)
+      // Crisp 2-pixel warm bronze-brown sunlit top-edge rim highlight along walkable overpass deck
       ctx.beginPath();
       for (let x = spanX0; x <= spanX1; x += 2) {
         const ty = this.getTunnelRoofProfileY(tun, x) + 1.8;
@@ -1522,19 +1556,8 @@ export class DestructibleTerrain {
         else ctx.lineTo(x, ty);
       }
       ctx.lineWidth = 2.0;
-      ctx.strokeStyle = '#e8b36e';
+      ctx.strokeStyle = '#b98456';
       ctx.stroke();
-
-      // 2D vertical steel I-beam ribs along bridge span
-      for (let rx = spanX0 + 28; rx < spanX1 - 14; rx += 36) {
-        ctx.fillStyle = '#3d3732';
-        ctx.fillRect(rx - 2.5, tun.roofTopY + 12, 5, tun.ceilingY - tun.roofTopY);
-        ctx.fillStyle = 'rgba(196, 174, 150, 0.16)';
-        ctx.fillRect(rx - 2.5, tun.roofTopY + 12, 1.5, tun.ceilingY - tun.roofTopY);
-        ctx.fillStyle = '#201915';
-        ctx.fillRect(rx - 3, tun.roofTopY + 12, 1, tun.ceilingY - tun.roofTopY);
-        ctx.fillRect(rx + 2, tun.roofTopY + 12, 1, tun.ceilingY - tun.roofTopY);
-      }
     } else {
       if (this.undergroundCanvas) {
         ctx.drawImage(this.undergroundCanvas, 0, 0);
@@ -1581,7 +1604,7 @@ export class DestructibleTerrain {
       ctx.stroke();
     }
 
-    // Crisp 2D arched steel soffit fascia along the tunnel ceiling underside
+    // Crisp 2D arched riveted steel soffit fascia along the tunnel ceiling underside
     ctx.beginPath();
     for (let x = spanX0; x <= spanX1; x += 4) {
       const by = this.getTunnelCeilingY(tun, x) - 3.5;
@@ -1589,7 +1612,7 @@ export class DestructibleTerrain {
       else ctx.lineTo(x, by);
     }
     ctx.lineWidth = 7;
-    ctx.strokeStyle = '#2d2622';
+    ctx.strokeStyle = '#383330';
     ctx.stroke();
 
     ctx.beginPath();
@@ -1599,12 +1622,12 @@ export class DestructibleTerrain {
       else ctx.lineTo(x, by);
     }
     ctx.lineWidth = 1.2;
-    ctx.strokeStyle = '#201915';
+    ctx.strokeStyle = '#1b1613';
     ctx.stroke();
 
     // Rivets along tunnel ceiling beam
-    ctx.fillStyle = '#927b63';
-    for (let rx = spanX0 + 14; rx < spanX1 - 10; rx += 22) {
+    ctx.fillStyle = '#a68c6e';
+    for (let rx = spanX0 + 14; rx < spanX1 - 10; rx += 20) {
       const ry = this.getTunnelCeilingY(tun, rx) - 3.8;
       ctx.beginPath();
       ctx.arc(rx, ry, 1.5, 0, Math.PI * 2);
@@ -1613,9 +1636,9 @@ export class DestructibleTerrain {
 
     ctx.restore();
 
-    // Subtle 2D vector outline around roof & arch ceiling
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = '#201915';
+    // Crisp 2D vector outline around roof & arch ceiling
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = '#1b1613';
     ctx.stroke();
     ctx.restore();
   }
@@ -1630,27 +1653,35 @@ export class DestructibleTerrain {
     const topY = Math.floor(tw.baseY - tw.height);
     const botY = Math.ceil(tw.baseY + 8);
 
-    // Build exact polygon matching mask silhouette
-    const buildPoly = () => {
+    // Build exact polygon matching mask silhouette (openBottom omits the bottom stroke so the tower
+    // welds seamlessly into the overpass roof instead of showing a disconnected black seam)
+    const buildPoly = (openBottom: boolean) => {
       ctx.beginPath();
       if (tw.style === 'smokestack') {
         const rimH = Math.round(tw.height * 0.08);
         const taperBot = Math.round(tw.height * 0.65);
-        ctx.moveTo(x0, topY);
+        ctx.moveTo(x0, botY);
+        ctx.lineTo(x0 + 4, topY + taperBot);
+        ctx.lineTo(x0 + 13, topY + rimH + 2);
+        ctx.lineTo(x0, topY + rimH);
+        ctx.lineTo(x0, topY);
         ctx.lineTo(x1, topY);
         ctx.lineTo(x1, topY + rimH);
         ctx.lineTo(x1 - 13, topY + rimH + 2);
         ctx.lineTo(x1 - 4, topY + taperBot);
         ctx.lineTo(x1, botY);
-        ctx.lineTo(x0, botY);
-        ctx.lineTo(x0 + 4, topY + taperBot);
-        ctx.lineTo(x0 + 13, topY + rimH + 2);
-        ctx.lineTo(x0, topY + rimH);
       } else if (tw.style === 'gantry') {
         const capH = Math.round(tw.height * 0.14);
         const midTop = topY + Math.round(tw.height * 0.52);
         const midBot = topY + Math.round(tw.height * 0.60);
-        ctx.moveTo(x0, topY);
+        ctx.moveTo(x0 + 5, botY);
+        ctx.lineTo(x0 + 5, midBot);
+        ctx.lineTo(x0 + 1, midBot);
+        ctx.lineTo(x0 + 1, midTop);
+        ctx.lineTo(x0 + 9, midTop);
+        ctx.lineTo(x0 + 9, topY + capH);
+        ctx.lineTo(x0, topY + capH);
+        ctx.lineTo(x0, topY);
         ctx.lineTo(x1, topY);
         ctx.lineTo(x1, topY + capH);
         ctx.lineTo(x1 - 9, topY + capH);
@@ -1659,303 +1690,233 @@ export class DestructibleTerrain {
         ctx.lineTo(x1 - 1, midBot);
         ctx.lineTo(x1 - 5, midBot);
         ctx.lineTo(x1 - 5, botY);
-        ctx.lineTo(x0 + 5, botY);
-        ctx.lineTo(x0 + 5, midBot);
-        ctx.lineTo(x0 + 1, midBot);
-        ctx.lineTo(x0 + 1, midTop);
-        ctx.lineTo(x0 + 9, midTop);
-        ctx.lineTo(x0 + 9, topY + capH);
-        ctx.lineTo(x0, topY + capH);
       } else if (tw.style === 'watchtower') {
         const capH = Math.round(tw.height * 0.12);
-        ctx.moveTo(x0, topY);
+        ctx.moveTo(x0 + 5, botY);
+        ctx.lineTo(x0 + 5, topY + capH);
+        ctx.lineTo(x0, topY + capH);
+        ctx.lineTo(x0, topY);
         ctx.lineTo(x1, topY);
         ctx.lineTo(x1, topY + capH);
         ctx.lineTo(x1 - 5, topY + capH);
         ctx.lineTo(x1 - 5, botY);
-        ctx.lineTo(x0 + 5, botY);
-        ctx.lineTo(x0 + 5, topY + capH);
-        ctx.lineTo(x0, topY + capH);
       } else {
         const capH = Math.round(tw.height * 0.14);
-        ctx.moveTo(x0 + 3, topY);
+        ctx.moveTo(x0, botY);
+        ctx.lineTo(x0, topY + capH);
+        ctx.lineTo(x0 + 3, topY + capH);
+        ctx.lineTo(x0 + 3, topY);
         ctx.lineTo(x1 - 3, topY);
         ctx.lineTo(x1 - 3, topY + capH);
         ctx.lineTo(x1, topY + capH);
         ctx.lineTo(x1, botY);
-        ctx.lineTo(x0, botY);
-        ctx.lineTo(x0, topY + capH);
-        ctx.lineTo(x0 + 3, topY + capH);
       }
-      ctx.closePath();
+      if (!openBottom) {
+        ctx.closePath();
+      }
     };
 
     ctx.save();
-    buildPoly();
+    buildPoly(false);
     ctx.save();
     ctx.clip();
 
-    // Clean flat 2D weathered metal plate base matching containers & trestle supports
-    ctx.fillStyle = tw.style === 'gantry' ? '#4d4742' : '#52453b';
+    // Base dark weathered umber-brown fill matching dark brown side tower sprites so clipped corners have zero gaps
+    ctx.fillStyle = '#5a361d';
     ctx.fillRect(x0, topY, tw.width, tw.height + 10);
 
-    // Subtle rusted plate weathering bands
-    ctx.fillStyle = 'rgba(138, 76, 38, 0.28)';
-    for (let wy = topY + 18; wy < botY; wy += 44) {
-      ctx.fillRect(x0, wy, tw.width, 16);
+    const texKey =
+      tw.style === 'gantry' || tw.style === 'watchtower' ? 'tower-gantry' : 'tower-smokestack';
+    const towerSrc = this.scene.textures.exists(texKey)
+      ? (this.scene.textures.get(texKey).getSourceImage() as
+          | HTMLImageElement
+          | HTMLCanvasElement
+          | undefined)
+      : undefined;
+
+    if (towerSrc) {
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      if (texKey === 'tower-gantry') {
+        const bleedX = Math.round(tw.width * 0.08);
+        ctx.drawImage(towerSrc, x0 - bleedX, topY - 1, tw.width + bleedX * 2, tw.height + 10);
+      } else {
+        const bleedX = 2;
+        ctx.drawImage(towerSrc, x0 - bleedX, topY - 1, tw.width + bleedX * 2, tw.height + 10);
+      }
+      ctx.restore();
     }
 
-    // Flat 2D stepped cel-shading edge strips (replaces muddy 3D cylinder gradient)
-    ctx.fillStyle = 'rgba(202, 174, 144, 0.18)';
-    ctx.fillRect(x0, topY, 10, tw.height + 10);
-    ctx.fillStyle = 'rgba(22, 17, 14, 0.24)';
-    ctx.fillRect(x1 - 10, topY, 10, tw.height + 10);
+    // Crisp 2-pixel warm bronze-brown sunlit top rim highlight on tower crown
+    ctx.fillStyle = '#b98456';
+    ctx.fillRect(x0, topY + 1.2, tw.width, 2.0);
 
-    // Central structural vertical spine with subtle 1px edges
-    ctx.fillStyle = '#3c342e';
-    ctx.fillRect(tw.x - 3, topY + 14, 6, tw.height - 16);
-    ctx.fillStyle = 'rgba(32, 25, 21, 0.65)';
-    ctx.fillRect(tw.x - 3, topY + 14, 1, tw.height - 16);
-    ctx.fillRect(tw.x + 2, topY + 14, 1, tw.height - 16);
+    ctx.restore();
 
-    // Horizontal steel plate tiers & 2D framed girder X-bracing
-    for (let py = topY + 34; py < botY - 8; py += 38) {
-      // Diagonal 2D girder X-bracing with gusset plates on tall gantry tiers
-      if (tw.style === 'gantry' && py + 38 < botY) {
-        const bxL = x0 + 11;
-        const bxR = x1 - 11;
-        const byT = py + 2;
-        const byB = py + 35;
+    // Stroke outer silhouette without a closed bottom line cutting across the overpass roof
+    buildPoly(true);
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = '#1b1613';
+    ctx.stroke();
 
-        // Outer subtle outline of struts
-        ctx.lineCap = 'butt';
-        ctx.strokeStyle = '#201915';
-        ctx.lineWidth = 6.2;
-        ctx.beginPath();
-        ctx.moveTo(bxL, byT);
-        ctx.lineTo(bxR, byB);
-        ctx.moveTo(bxR, byT);
-        ctx.lineTo(bxL, byB);
-        ctx.stroke();
+    // Unified riveted steel mounting collar & gusset plates welding the tower into the overpass deck
+    const baseInset = tw.style === 'gantry' || tw.style === 'watchtower' ? 5 : 0;
+    const flangeL = x0 + baseInset - 7;
+    const flangeR = x1 - baseInset + 7;
+    const flangeW = flangeR - flangeL;
+    const flangeY = Math.floor(tw.baseY - 4);
+    const flangeH = 12;
 
-        // Inner steel strut fill
-        ctx.strokeStyle = '#6c6258';
-        ctx.lineWidth = 3.8;
-        ctx.beginPath();
-        ctx.moveTo(bxL, byT);
-        ctx.lineTo(bxR, byB);
-        ctx.moveTo(bxR, byT);
-        ctx.lineTo(bxL, byB);
-        ctx.stroke();
+    // Angled steel side gussets bridging tower walls to overpass deck
+    ctx.fillStyle = '#4b453e';
+    ctx.strokeStyle = '#1b1613';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(x0 + baseInset, tw.baseY - 16);
+    ctx.lineTo(flangeL, tw.baseY + 2);
+    ctx.lineTo(x0 + baseInset + 2, tw.baseY + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
 
-        // Center gusset plate
-        ctx.fillStyle = '#8b6a3b';
-        ctx.fillRect(tw.x - 5, (byT + byB) * 0.5 - 4, 10, 8);
-        ctx.strokeStyle = '#201915';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(tw.x - 5, (byT + byB) * 0.5 - 4, 10, 8);
-      }
+    ctx.beginPath();
+    ctx.moveTo(x1 - baseInset, tw.baseY - 16);
+    ctx.lineTo(flangeR, tw.baseY + 2);
+    ctx.lineTo(x1 - baseInset - 2, tw.baseY + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
 
-      // Horizontal steel plate seam + subtle 1px highlight
-      ctx.fillStyle = '#201915';
-      ctx.fillRect(x0, py, tw.width, 1.2);
-      ctx.fillStyle = 'rgba(202, 178, 152, 0.22)';
-      ctx.fillRect(x0, py + 1.2, tw.width, 1);
+    // Horizontal bolted steel collar plate straddling the tower-to-overpass seam
+    ctx.fillStyle = '#564e46';
+    ctx.fillRect(flangeL, flangeY, flangeW, flangeH);
+    ctx.fillStyle = '#8b7b67';
+    ctx.fillRect(flangeL + 1, flangeY + 1, flangeW - 2, 2);
+    ctx.fillStyle = '#2d2722';
+    ctx.fillRect(flangeL + 1, flangeY + flangeH - 2, flangeW - 2, 2);
+    ctx.strokeRect(flangeL, flangeY, flangeW, flangeH);
 
-      // Rivet dots below seam
-      ctx.fillStyle = '#9c846b';
-      for (let rx = x0 + 10; rx <= x1 - 10; rx += 14) {
-        ctx.beginPath();
-        ctx.arc(rx, py + 5.5, 1.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // Subtle 2D vector surface wear: faint rust streaks, light edge scratches, and minimal stencil decals
-    const rand = this.createSeededRng(this.seedOffset * 31 + Math.round(tw.x));
-
-    // Faint vertical rust streaks dripping from seam rivets & upper collar
-    for (let sIdx = 0; sIdx < 6; sIdx++) {
-      const rx = x0 + 10 + rand() * Math.max(8, tw.width - 20);
-      const ry = topY + 8 + rand() * Math.max(20, tw.height * 0.65);
-      const rw = 1.6 + rand() * 1.8;
-      const rh = 14 + rand() * 20;
-      const streakGrad = ctx.createLinearGradient(0, ry, 0, ry + rh);
-      streakGrad.addColorStop(0, 'rgba(136, 58, 22, 0.34)');
-      streakGrad.addColorStop(0.55, 'rgba(122, 50, 20, 0.16)');
-      streakGrad.addColorStop(1, 'rgba(122, 50, 20, 0)');
-      ctx.fillStyle = streakGrad;
+    // Rivets along the mounting collar
+    ctx.fillStyle = '#c4a987';
+    for (let rx = flangeL + 7; rx <= flangeR - 6; rx += 11) {
       ctx.beginPath();
-      ctx.moveTo(rx - rw * 0.5, ry);
-      ctx.lineTo(rx + rw * 0.5, ry);
-      ctx.lineTo(rx + rw * 0.18, ry + rh);
-      ctx.lineTo(rx - rw * 0.18, ry + rh);
-      ctx.closePath();
+      ctx.arc(rx, flangeY + flangeH * 0.5, 1.4, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Light edge scratches along side bevels & plate corners
-    ctx.lineCap = 'round';
-    for (let cIdx = 0; cIdx < 6; cIdx++) {
-      const onLeft = cIdx % 2 === 0;
-      const sx = onLeft ? x0 + 5 + rand() * 10 : x1 - 5 - rand() * 10;
-      const sy = topY + 24 + rand() * Math.max(24, tw.height - 44);
-      const len = 6 + rand() * 7;
-      const ang = (onLeft ? -0.28 : 0.28) + (rand() - 0.5) * 0.32;
-      const ex = sx + (onLeft ? 1 : -1) * Math.cos(ang) * len;
-      const ey = sy + Math.sin(ang) * len;
-
-      ctx.strokeStyle = 'rgba(20, 15, 12, 0.24)';
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy + 1);
-      ctx.lineTo(ex, ey + 1);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(226, 232, 238, 0.30)';
-      ctx.lineWidth = 1.0;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(ex, ey);
-      ctx.stroke();
-    }
-
-    // Minimal stencil decal on upper-mid plate bay
-    const isLeftSide = tw.x < WORLD_W * 0.5;
-    const stencilText =
-      tw.style === 'smokestack'
-        ? isLeftSide
-          ? 'STK-01'
-          : 'STK-02'
-        : tw.style === 'gantry'
-          ? isLeftSide
-            ? 'GNT-01'
-            : 'GNT-02'
-          : tw.style === 'watchtower'
-            ? isLeftSide
-              ? 'WT-01'
-              : 'WT-02'
-            : 'BNK-01';
-    const stencilY =
-      tw.style === 'gantry'
-        ? topY + Math.round(tw.height * 0.68)
-        : topY + Math.round(tw.height * 0.30);
-
-    ctx.save();
-    ctx.fillStyle = 'rgba(236, 222, 198, 0.28)';
-    ctx.font = 'bold 9px "ChakraPetch", monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(stencilText, tw.x, stencilY);
-    // Tiny stencil accent bar above/below code
-    ctx.fillStyle = 'rgba(232, 178, 92, 0.25)';
-    ctx.fillRect(tw.x - 12, stencilY - 7, 24, 1.5);
-    ctx.restore();
-
-    // Industrial hazard bands near top (and mid-deck for multi-tier gantries)
-    if (tw.style !== 'bunker') {
-      const bands = tw.style === 'gantry' ? [0.11, 0.54] : [0.14];
-      for (const bFrac of bands) {
-        const bandY = topY + Math.round(tw.height * bFrac);
-        ctx.fillStyle = '#c48224';
-        ctx.fillRect(x0, bandY, tw.width, 8);
-        ctx.fillStyle = '#241d18';
-        for (let hx = x0 - 12; hx < x1 + 12; hx += 15) {
-          ctx.beginPath();
-          ctx.moveTo(hx, bandY + 8);
-          ctx.lineTo(hx + 6, bandY);
-          ctx.lineTo(hx + 11, bandY);
-          ctx.lineTo(hx + 5, bandY + 8);
-          ctx.closePath();
-          ctx.fill();
-        }
-        ctx.fillStyle = '#201915';
-        ctx.fillRect(x0, bandY, tw.width, 1);
-        ctx.fillRect(x0, bandY + 8, tw.width, 1);
-      }
-    }
-
-    // Gantry mid-tier catwalk shelf 2px warm rim highlight
-    if (tw.style === 'gantry') {
-      const midTop = topY + Math.round(tw.height * 0.52);
-      ctx.fillStyle = '#e0ab6a';
-      ctx.fillRect(x0 + 1, midTop + 1, tw.width - 2, 1.8);
-    }
-
-    // Rusted top armor cap & crisp 2-pixel warm top rim highlight
-    ctx.fillStyle = '#734a30';
-    ctx.fillRect(x0, topY, tw.width, 7);
-    ctx.fillStyle = '#ebb672';
-    ctx.fillRect(x0, topY + 1.2, tw.width, 2.0);
-    ctx.fillStyle = '#201915';
-    ctx.fillRect(x0, topY + 7, tw.width, 1);
-
-    ctx.restore();
-
-    buildPoly();
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = '#201915';
-    ctx.stroke();
     ctx.restore();
   }
 
   private renderTunnelBackdrop(): void {
     if (this.tunnelBgGfx) {
-      this.tunnelBgGfx.destroy();
+      this.tunnelBgGfx.destroy(true);
     }
-    const g = this.scene.add.graphics().setDepth(6);
-    this.tunnelBgGfx = g;
+    const container = this.scene.add.container(0, 0).setDepth(6);
+    this.tunnelBgGfx = container;
+    const hasInteriorTex = this.scene.textures.exists('tunnel-interior');
+    const g = this.scene.add.graphics();
 
     for (const tun of this.tunnels) {
-      const pad = 6;
-      const x0 = tun.x0 - pad;
-      const x1 = tun.x1 + pad;
+      // Align flush with overpass roof edges so tower, overpass, and tunnel read as one monolithic structure
+      const x0 = tun.x0;
+      const x1 = tun.x1;
       const topY = tun.ceilingY - 12;
       const botY = tun.floorY + 8;
+      const foundationBotY = BEDROCK_Y + 2;
+      const spanW = Math.max(16, x1 - x0);
+      const spanH = Math.max(16, botY - topY);
 
-      // Shadowed recessed back-wall plate inside tunnel
-      g.fillStyle(0x211914, 0.58);
-      g.fillRect(x0 + 8, topY, x1 - x0 - 16, botY - topY);
-
-      // Vertical recessed steel H-beam support pillars (behind tanks)
-      const span = tun.x1 - tun.x0;
-      const pillarCount = span > 260 ? 4 : 2;
-      for (let i = 0; i < pillarCount; i++) {
-        const px =
-          pillarCount === 2
-            ? i === 0
-              ? tun.x0 + 16
-              : tun.x1 - 28
-            : tun.x0 + 20 + (i * (span - 52)) / (pillarCount - 1);
-        g.fillStyle(0x312822, 0.88);
-        g.fillRect(px, topY, 12, botY - topY);
-        g.fillStyle(0x463a31, 0.7);
-        g.fillRect(px + 2, topY, 3, botY - topY);
-        g.lineStyle(1.1, 0x1b1511, 0.85);
-        g.strokeRect(px, topY, 12, botY - topY);
-
-        // 2D gusset bracket at top of pillar
-        const dir = i === 0 ? 1 : -1;
-        const bx = dir === 1 ? px + 12 : px;
-        g.fillStyle(0x3b3028, 0.9);
-        g.beginPath();
-        g.moveTo(bx, topY + 26);
-        g.lineTo(bx + dir * 20, topY + 4);
-        g.lineTo(bx, topY + 4);
-        g.closePath();
-        g.fillPath();
-        g.lineStyle(1, 0x1b1511, 0.8);
-        g.strokePath();
+      if (hasInteriorTex) {
+        const bays = spanW > 240 ? 2 : 1;
+        const bayW = spanW / bays;
+        for (let b = 0; b < bays; b++) {
+          const img = this.scene.add
+            .image(x0 + b * bayW, topY, 'tunnel-interior')
+            .setOrigin(0, 0)
+            .setDisplaySize(bayW + 1, spanH)
+            .setAlpha(0.95);
+          container.add(img);
+        }
+      } else {
+        g.fillStyle(0x211914, 0.78);
+        g.fillRect(x0, topY, spanW, spanH);
       }
+
+      // Top recess shadow under the tunnel arch so the overpass girder casts depth
+      g.fillStyle(0x110c09, 0.42);
+      g.fillRect(x0, topY, spanW, 18);
+
+      // Continuous structural steel portal piers & deep foundation pilings anchoring all the way down to bedrock
+      const pierW = tun.kind === 'overpass' ? 13 : 11;
+      const pierH = foundationBotY - topY;
+      for (const px of [x0, x1 - pierW]) {
+        // Deep steel foundation piling extending all the way down into the earth cross-section to bedrock
+        g.fillStyle(0x3a342e, 1);
+        g.fillRect(px, topY, pierW, pierH);
+        // Inner bevel highlight & dark outer edge matching overpass steel trim
+        g.fillStyle(0x6e6255, 0.65);
+        g.fillRect(px + 2, topY, 2, pierH);
+        g.fillStyle(0x1b1613, 0.9);
+        g.fillRect(px, topY, 1.5, pierH);
+        g.fillRect(px + pierW - 1.5, topY, 1.5, pierH);
+
+        // Rivets running down the portal pier column and deep foundation piling
+        g.fillStyle(0xa68c6e, 0.85);
+        for (let ry = topY + 22; ry < foundationBotY - 8; ry += 18) {
+          g.fillCircle(px + pierW * 0.5, ry, 1.4);
+        }
+
+        // Subterranean structural collar seams along the deep piling so craters reveal heavy bolted steel piers
+        for (let sy = tun.floorY + 34; sy < foundationBotY - 12; sy += 36) {
+          g.fillStyle(0x2b2621, 1);
+          g.fillRect(px - 1, sy, pierW + 2, 5);
+          g.fillStyle(0x706354, 0.6);
+          g.fillRect(px, sy + 1, pierW, 1.5);
+          g.lineStyle(1, 0x1b1613, 0.9);
+          g.strokeRect(px - 1, sy, pierW + 2, 5);
+        }
+
+        // Heavy bolted ground footing collar right at floorY
+        const footW = pierW + 8;
+        const footX = px === x0 ? px - 4 : px - 4;
+        g.fillStyle(0x4a423a, 1);
+        g.fillRect(footX, tun.floorY - 6, footW, 10);
+        g.fillStyle(0x8a7a66, 0.7);
+        g.fillRect(footX + 1, tun.floorY - 5, footW - 2, 2);
+        g.lineStyle(1.4, 0x1b1613, 1);
+        g.strokeRect(footX, tun.floorY - 6, footW, 10);
+      }
+
+      // Angled steel corner haunch brackets joining the portal piers seamlessly into the overpass arch
+      g.fillStyle(0x3e3731, 1);
+      g.lineStyle(1.4, 0x1b1613, 1);
+      g.beginPath();
+      g.moveTo(x0 + pierW - 1, topY + 10);
+      g.lineTo(x0 + pierW + 18, topY + 10);
+      g.lineTo(x0 + pierW - 1, topY + 30);
+      g.closePath();
+      g.fillPath();
+      g.strokePath();
+
+      g.beginPath();
+      g.moveTo(x1 - pierW + 1, topY + 10);
+      g.lineTo(x1 - pierW - 18, topY + 10);
+      g.lineTo(x1 - pierW + 1, topY + 30);
+      g.closePath();
+      g.fillPath();
+      g.strokePath();
     }
+
+    container.add(g);
   }
 
   public getMaterialAt(x: number, y: number): number {
     const ix = Math.round(x);
     const iy = Math.round(y);
-    if (ix < 0 || ix >= WORLD_W || iy < 0) return 0;
+    if (ix < 0 || ix >= this.worldW || iy < 0) return 0;
     if (iy >= WORLD_H) return 2;
-    return this.mask[iy * WORLD_W + ix];
+    return this.mask[iy * this.worldW + ix];
   }
 
   public isSolid(x: number, y: number): boolean {
@@ -1986,7 +1947,7 @@ export class DestructibleTerrain {
   }
 
   public getInitialHeight(x: number): number {
-    const ix = Phaser.Math.Clamp(Math.round(x), 0, WORLD_W - 1);
+    const ix = Phaser.Math.Clamp(Math.round(x), 0, this.worldW - 1);
     return this.initialHeights[ix];
   }
 
@@ -1994,10 +1955,10 @@ export class DestructibleTerrain {
    * Finds the highest solid surface at or below `fromY` (scanning downward from `fromY`).
    */
   public findSurfaceBelow(x: number, fromY: number): number {
-    const ix = Phaser.Math.Clamp(Math.round(x), 0, WORLD_W - 1);
+    const ix = Phaser.Math.Clamp(Math.round(x), 0, this.worldW - 1);
     const startY = Phaser.Math.Clamp(Math.floor(fromY), 0, WORLD_H - 1);
     for (let y = startY; y < WORLD_H; y++) {
-      if (this.mask[y * WORLD_W + ix] !== 0) {
+      if (this.mask[y * this.worldW + ix] !== 0) {
         return y;
       }
     }
@@ -2013,11 +1974,11 @@ export class DestructibleTerrain {
     let y = scanStart;
 
     // If scanStart is solid (could be inside a wall or low overhang), scan down for air first
-    if (this.mask[y * WORLD_W + colX] !== 0) {
+    if (this.mask[y * this.worldW + colX] !== 0) {
       const airLimit = Math.min(WORLD_H - 1, Math.ceil(footY + 8));
       let foundAir = false;
       while (y <= airLimit) {
-        if (this.mask[y * WORLD_W + colX] === 0) {
+        if (this.mask[y * this.worldW + colX] === 0) {
           foundAir = true;
           break;
         }
@@ -2029,7 +1990,7 @@ export class DestructibleTerrain {
     }
 
     for (; y < WORLD_H; y++) {
-      if (this.mask[y * WORLD_W + colX] !== 0) {
+      if (this.mask[y * this.worldW + colX] !== 0) {
         return y;
       }
     }
@@ -2076,7 +2037,7 @@ export class DestructibleTerrain {
     for (let i = 0; i < 7; i++) {
       let colX = Math.round(centerX + halfSpan * offsets[i]);
       if (colX < 0) colX = 0;
-      else if (colX >= WORLD_W) colX = WORLD_W - 1;
+      else if (colX >= this.worldW) colX = this.worldW - 1;
       const y = this.sampleWalkableColumn(colX, footY, maxClimbUp);
       if (y !== null) {
         samples[i] = y;
@@ -2090,7 +2051,7 @@ export class DestructibleTerrain {
     if (validCount === 0) {
       let midX = Math.round(centerX);
       if (midX < 0) midX = 0;
-      else if (midX >= WORLD_W) midX = WORLD_W - 1;
+      else if (midX >= this.worldW) midX = this.worldW - 1;
       const fallbackY = this.findSurfaceBelow(midX, footY);
       return {
         supported: fallbackY <= footY + 4.0,
@@ -2133,9 +2094,9 @@ export class DestructibleTerrain {
    * can step up any crater slope and has enough vertical headroom to fit through tunnels/archways.
    */
   public canTankMove(nextX: number, moveDir: number, footY: number, maxStepPx = 28): boolean {
-    const centerCol = Phaser.Math.Clamp(Math.round(nextX), 8, WORLD_W - 9);
-    const innerCol = Phaser.Math.Clamp(Math.round(nextX + moveDir * 13), 8, WORLD_W - 9);
-    const outerCol = Phaser.Math.Clamp(Math.round(nextX + moveDir * 24), 8, WORLD_W - 9);
+    const centerCol = Phaser.Math.Clamp(Math.round(nextX), 8, this.worldW - 9);
+    const innerCol = Phaser.Math.Clamp(Math.round(nextX + moveDir * 13), 8, this.worldW - 9);
+    const outerCol = Phaser.Math.Clamp(Math.round(nextX + moveDir * 24), 8, this.worldW - 9);
 
     const gyCenter = this.sampleWalkableColumn(centerCol, footY, maxStepPx);
     if (gyCenter === null || footY - gyCenter > maxStepPx) {
@@ -2168,7 +2129,7 @@ export class DestructibleTerrain {
       const minClearY = Math.max(0, Math.floor(gy - 44));
       const maxClearY = Math.max(0, Math.floor(gy - 14));
       for (let y = minClearY; y <= maxClearY; y++) {
-        if (this.mask[y * WORLD_W + px] !== 0) {
+        if (this.mask[y * this.worldW + px] !== 0) {
           solidBodyHits++;
         }
       }
@@ -2191,7 +2152,7 @@ export class DestructibleTerrain {
     const smoothPad = Math.max(26, Math.ceil(radius * 0.52));
     const rOuter = Math.ceil(Math.max(radius, isAcid ? stainR + 4 : 0) + smoothPad);
     const x0 = Math.max(0, Math.floor(cx - rOuter));
-    const x1 = Math.min(WORLD_W - 1, Math.ceil(cx + rOuter));
+    const x1 = Math.min(this.worldW - 1, Math.ceil(cx + rOuter));
     const y0 = Math.max(0, Math.floor(cy - rOuter));
     const y1 = Math.min(BEDROCK_Y - 1, Math.ceil(cy + rOuter));
 
@@ -2208,7 +2169,7 @@ export class DestructibleTerrain {
     // Snapshot pre-explosion mask inside the crater box
     const oldMask = this.scratchOldMask;
     for (let ly = 0; ly < boxH; ly++) {
-      const rowOff = (y0 + ly) * WORLD_W + x0;
+      const rowOff = (y0 + ly) * this.worldW + x0;
       oldMask.set(this.mask.subarray(rowOff, rowOff + boxW), ly * boxW);
     }
 
@@ -2226,7 +2187,7 @@ export class DestructibleTerrain {
       for (let x = x0; x <= x1; x++) {
         const dx = x - cx;
         const distSq = dx * dx + dy * dy;
-        const mat = this.mask[y * WORLD_W + x];
+        const mat = this.mask[y * this.worldW + x];
         if (mat === 0 || mat === 2) continue;
 
         if (isAcid) {
@@ -2237,7 +2198,7 @@ export class DestructibleTerrain {
             const acidRx = (Math.max(12, radius) + flare) * jitter;
             const acidRy = Math.max(8, radius * 0.65) * jitter;
             if ((dx * dx) / (acidRx * acidRx) + (dy * dy) / (acidRy * acidRy) <= 1.0) {
-              this.mask[y * WORLD_W + x] = 0;
+              this.mask[y * this.worldW + x] = 0;
               carvedNormal++;
             }
           }
@@ -2251,19 +2212,19 @@ export class DestructibleTerrain {
           if (distSq <= effR * effR) touchedArmored = true;
           const armorR = effR * (shellType === 'ap' ? 0.85 : 0.36);
           if (distSq <= armorR * armorR) {
-            this.mask[y * WORLD_W + x] = 0;
+            this.mask[y * this.worldW + x] = 0;
             carvedArmored++;
           }
         } else if (mat === 1 && dy < 0) {
           const flare = Math.min(radius * 0.35, -dy * 0.32);
           const rx = effR + flare;
           if ((dx * dx) / (rx * rx) + (dy * dy) / (effR * effR) <= 1.0) {
-            this.mask[y * WORLD_W + x] = 0;
+            this.mask[y * this.worldW + x] = 0;
             carvedNormal++;
           }
         } else {
           if (distSq <= effR * effR) {
-            this.mask[y * WORLD_W + x] = 0;
+            this.mask[y * this.worldW + x] = 0;
             carvedNormal++;
           }
         }
@@ -2275,7 +2236,7 @@ export class DestructibleTerrain {
       let bufA = this.scratchBufA;
       let bufB = this.scratchBufB;
       for (let ly = 0; ly < boxH; ly++) {
-        const rowOff = (y0 + ly) * WORLD_W + x0;
+        const rowOff = (y0 + ly) * this.worldW + x0;
         bufA.set(this.mask.subarray(rowOff, rowOff + boxW), ly * boxW);
       }
       bufB.set(bufA.subarray(0, boxSize));
@@ -2320,7 +2281,7 @@ export class DestructibleTerrain {
       }
 
       for (let ly = 0; ly < boxH; ly++) {
-        const rowOff = (y0 + ly) * WORLD_W + x0;
+        const rowOff = (y0 + ly) * this.worldW + x0;
         this.mask.set(bufA.subarray(ly * boxW, ly * boxW + boxW), rowOff);
       }
 
@@ -2335,13 +2296,13 @@ export class DestructibleTerrain {
         if (lx <= 1 || lx >= boxW - 2) {
           locked[lx] = 1;
         }
-        if (y0 > 0 && this.mask[(y0 - 1) * WORLD_W + gx] !== 0) {
+        if (y0 > 0 && this.mask[(y0 - 1) * this.worldW + gx] !== 0) {
           locked[lx] = 1; // Tall wall/tower extends above crater band
         }
 
         let foundY = -1;
         for (let gy = y0; gy <= y1; gy++) {
-          const m = this.mask[gy * WORLD_W + gx];
+          const m = this.mask[gy * this.worldW + gx];
           if (m !== 0) {
             foundY = gy;
             if (m === 3 || m === 4 || m === 2) {
@@ -2360,17 +2321,17 @@ export class DestructibleTerrain {
           // Clear fragile thin overhanging crust (<=10px thick over small <36px air pocket)
           if (!locked[lx]) {
             let crustEnd = foundY;
-            while (crustEnd <= y1 && crustEnd - foundY <= 10 && this.mask[crustEnd * WORLD_W + gx] === 1) {
+            while (crustEnd <= y1 && crustEnd - foundY <= 10 && this.mask[crustEnd * this.worldW + gx] === 1) {
               crustEnd++;
             }
-            if (crustEnd - foundY <= 10 && crustEnd <= y1 && this.mask[crustEnd * WORLD_W + gx] === 0) {
+            if (crustEnd - foundY <= 10 && crustEnd <= y1 && this.mask[crustEnd * this.worldW + gx] === 0) {
               let airEnd = crustEnd;
-              while (airEnd <= Math.min(BEDROCK_Y - 1, crustEnd + 40) && this.mask[airEnd * WORLD_W + gx] === 0) {
+              while (airEnd <= Math.min(BEDROCK_Y - 1, crustEnd + 40) && this.mask[airEnd * this.worldW + gx] === 0) {
                 airEnd++;
               }
               if (airEnd - crustEnd < 36) {
                 for (let cyClear = foundY; cyClear < crustEnd; cyClear++) {
-                  this.mask[cyClear * WORLD_W + gx] = 0;
+                  this.mask[cyClear * this.worldW + gx] = 0;
                 }
                 surfY[lx] = airEnd;
               }
@@ -2424,15 +2385,15 @@ export class DestructibleTerrain {
         const newY = Phaser.Math.Clamp(Math.round(surfY[lx]), y0, y1 + 1);
         if (newY > origY) {
           for (let gy = origY; gy < newY && gy <= y1; gy++) {
-            if (this.mask[gy * WORLD_W + gx] === 1) {
-              this.mask[gy * WORLD_W + gx] = 0;
+            if (this.mask[gy * this.worldW + gx] === 1) {
+              this.mask[gy * this.worldW + gx] = 0;
               carvedNormal++;
             }
           }
         } else if (newY < origY) {
           for (let gy = newY; gy < origY && gy <= y1; gy++) {
-            if (this.mask[gy * WORLD_W + gx] === 0) {
-              this.mask[gy * WORLD_W + gx] = 1;
+            if (this.mask[gy * this.worldW + gx] === 0) {
+              this.mask[gy * this.worldW + gx] = 1;
             }
           }
         }
@@ -2451,7 +2412,7 @@ export class DestructibleTerrain {
     let anyNewlyCarved = false;
     for (let ly = 0; ly < boxH; ly++) {
       const gy = y0 + ly;
-      const rowMask = gy * WORLD_W + x0;
+      const rowMask = gy * this.worldW + x0;
       const rowLocal = ly * boxW;
       for (let lx = 0; lx < boxW; lx++) {
         const idx = rowLocal + lx;
@@ -2485,7 +2446,7 @@ export class DestructibleTerrain {
 
     for (let ly = 0; ly < boxH; ly++) {
       const gy = y0 + ly;
-      const rowMask = gy * WORLD_W + x0;
+      const rowMask = gy * this.worldW + x0;
       const rowLocal = ly * boxW;
       for (let lx = 0; lx < boxW; lx++) {
         const idx = rowLocal + lx;
@@ -2607,7 +2568,7 @@ export class DestructibleTerrain {
     const trailExtent = moveDir !== 0 ? halfSpan + 6 : halfSpan + 14;
     const leadExtent = moveDir !== 0 ? halfSpan + 44 : halfSpan + 14;
     const x0 = Math.max(0, Math.round(moveDir === -1 ? centerX - leadExtent : centerX - trailExtent));
-    const x1 = Math.min(WORLD_W - 1, Math.round(moveDir === 1 ? centerX + leadExtent : centerX + trailExtent));
+    const x1 = Math.min(this.worldW - 1, Math.round(moveDir === 1 ? centerX + leadExtent : centerX + trailExtent));
 
     const maxClimbUp = 62;
     const maxDropDown = 52;
@@ -2641,16 +2602,16 @@ export class DestructibleTerrain {
       }
 
       let colY: number | null = null;
-      if (this.mask[probeY * WORLD_W + gx] === 0) {
+      if (this.mask[probeY * this.worldW + gx] === 0) {
         for (let y = probeY; y <= dropMaxY; y++) {
-          if (this.mask[y * WORLD_W + gx] !== 0) {
+          if (this.mask[y * this.worldW + gx] !== 0) {
             colY = y;
             break;
           }
         }
       } else {
         for (let y = probeY; y >= climbMinY; y--) {
-          if (this.mask[y * WORLD_W + gx] === 0) {
+          if (this.mask[y * this.worldW + gx] === 0) {
             colY = y + 1;
             break;
           }
@@ -2664,7 +2625,7 @@ export class DestructibleTerrain {
         continue;
       }
 
-      const mat = this.mask[colY * WORLD_W + gx];
+      const mat = this.mask[colY * this.worldW + gx];
       if (mat !== 1) {
         locked[lx] = 1;
         surfY[lx] = colY;
@@ -2677,7 +2638,7 @@ export class DestructibleTerrain {
       let solidRun = 0;
       const headTop = Math.max(0, colY - 40);
       for (let y = colY - 1; y >= headTop; y--) {
-        const m = this.mask[y * WORLD_W + gx];
+        const m = this.mask[y * this.worldW + gx];
         if (m === 3 || m === 4) {
           blockedCeiling = true;
           break;
@@ -2808,10 +2769,10 @@ export class DestructibleTerrain {
 
       // Remove isolated thin floating dirt specks directly above the tread path
       for (let gy = Math.max(y0 + 2, newS - 16); gy < newS; gy++) {
-        if (this.mask[gy * WORLD_W + gx] === 1) {
-          const aboveClear = gy - 5 < 0 || this.mask[(gy - 5) * WORLD_W + gx] === 0;
+        if (this.mask[gy * this.worldW + gx] === 1) {
+          const aboveClear = gy - 5 < 0 || this.mask[(gy - 5) * this.worldW + gx] === 0;
           if (aboveClear) {
-            this.mask[gy * WORLD_W + gx] = 0;
+            this.mask[gy * this.worldW + gx] = 0;
             colChanged[lx] = 1;
             colMinY[lx] = Math.min(colMinY[lx], gy);
             colMaxY[lx] = Math.max(colMaxY[lx], gy + 10);
@@ -2822,8 +2783,8 @@ export class DestructibleTerrain {
 
       if (newS > oldS) {
         for (let gy = oldS; gy < newS; gy++) {
-          if (this.mask[gy * WORLD_W + gx] === 1) {
-            this.mask[gy * WORLD_W + gx] = 0;
+          if (this.mask[gy * this.worldW + gx] === 1) {
+            this.mask[gy * this.worldW + gx] = 0;
             colChanged[lx] = 1;
             anyChanged = true;
           }
@@ -2834,8 +2795,8 @@ export class DestructibleTerrain {
         }
       } else if (newS < oldS) {
         for (let gy = newS; gy < oldS; gy++) {
-          if (this.mask[gy * WORLD_W + gx] === 0) {
-            this.mask[gy * WORLD_W + gx] = 1;
+          if (this.mask[gy * this.worldW + gx] === 0) {
+            this.mask[gy * this.worldW + gx] = 1;
             colChanged[lx] = 1;
             anyChanged = true;
           }
@@ -2851,13 +2812,13 @@ export class DestructibleTerrain {
         let pocketEnd = newS + 1;
         while (
           pocketEnd <= Math.min(y1 - 1, newS + 10) &&
-          this.mask[pocketEnd * WORLD_W + gx] === 0
+          this.mask[pocketEnd * this.worldW + gx] === 0
         ) {
           pocketEnd++;
         }
-        if (pocketEnd > newS + 1 && pocketEnd <= newS + 10 && this.mask[pocketEnd * WORLD_W + gx] !== 0) {
+        if (pocketEnd > newS + 1 && pocketEnd <= newS + 10 && this.mask[pocketEnd * this.worldW + gx] !== 0) {
           for (let gy = newS + 1; gy < pocketEnd; gy++) {
-            this.mask[gy * WORLD_W + gx] = 1;
+            this.mask[gy * this.worldW + gx] = 1;
           }
           colMaxY[lx] = Math.max(colMaxY[lx], pocketEnd + 4);
         }
@@ -2890,7 +2851,7 @@ export class DestructibleTerrain {
 
     for (let ly = 0; ly < boxH; ly++) {
       const gy = y0 + ly;
-      const rowMask = gy * WORLD_W + x0;
+      const rowMask = gy * this.worldW + x0;
       const rowLocal = ly * boxW;
       for (let lx = 0; lx < boxW; lx++) {
         if (this.mask[rowMask + lx] === 0) {
@@ -2902,7 +2863,7 @@ export class DestructibleTerrain {
 
     for (let ly = 0; ly < boxH; ly++) {
       const gy = y0 + ly;
-      const rowMask = gy * WORLD_W + x0;
+      const rowMask = gy * this.worldW + x0;
       const rowLocal = ly * boxW;
       for (let lx = 0; lx < boxW; lx++) {
         const idx = rowLocal + lx;
@@ -2947,8 +2908,8 @@ export class DestructibleTerrain {
   }
 
   private writeUndergroundRgb(data: Uint8ClampedArray, p: number, gx: number, gy: number): void {
-    if (this.undergroundPixels && gx >= 0 && gx < WORLD_W && gy >= 0 && gy < WORLD_H) {
-      const up = (gy * WORLD_W + gx) * 4;
+    if (this.undergroundPixels && gx >= 0 && gx < this.worldW && gy >= 0 && gy < WORLD_H) {
+      const up = (gy * this.worldW + gx) * 4;
       data[p] = this.undergroundPixels[up];
       data[p + 1] = this.undergroundPixels[up + 1];
       data[p + 2] = this.undergroundPixels[up + 2];
@@ -2976,7 +2937,7 @@ export class DestructibleTerrain {
     for (let dy = 1; dy <= 4; dy++) {
       const sy = gy - dy;
       if (sy < 0) return true;
-      if (this.mask[sy * WORLD_W + gx] === 0) return true;
+      if (this.mask[sy * this.worldW + gx] === 0) return true;
     }
     return false;
   }
@@ -3027,7 +2988,7 @@ export class DestructibleTerrain {
   ): { carvedCount: number; hitBarrier: boolean; hitArmored: boolean } {
     const outerR = radius + 7;
     const minX = Math.max(0, Math.floor(Math.min(x0, x1) - outerR));
-    const maxX = Math.min(WORLD_W - 1, Math.ceil(Math.max(x0, x1) + outerR));
+    const maxX = Math.min(this.worldW - 1, Math.ceil(Math.max(x0, x1) + outerR));
     const minY = Math.max(0, Math.floor(Math.min(y0, y1) - outerR));
     const maxY = Math.min(BEDROCK_Y - 1, Math.ceil(Math.max(y0, y1) + outerR));
 
@@ -3044,7 +3005,7 @@ export class DestructibleTerrain {
     const data = this.terrainPixels;
 
     for (let y = minY; y <= maxY; y++) {
-      const rowOff = y * WORLD_W;
+      const rowOff = y * this.worldW;
       for (let x = minX; x <= maxX; x++) {
         const idx = rowOff + x;
         const mat = this.mask[idx];
@@ -3101,13 +3062,13 @@ export class DestructibleTerrain {
   ): { supported: boolean; groundY: number } {
     let xL = Math.round(centerX - width * 0.34);
     if (xL < 0) xL = 0;
-    else if (xL >= WORLD_W) xL = WORLD_W - 1;
+    else if (xL >= this.worldW) xL = this.worldW - 1;
     let xM = Math.round(centerX);
     if (xM < 0) xM = 0;
-    else if (xM >= WORLD_W) xM = WORLD_W - 1;
+    else if (xM >= this.worldW) xM = this.worldW - 1;
     let xR = Math.round(centerX + width * 0.34);
     if (xR < 0) xR = 0;
-    else if (xR >= WORLD_W) xR = WORLD_W - 1;
+    else if (xR >= this.worldW) xR = this.worldW - 1;
 
     const yL = this.sampleWalkableColumn(xL, footY, 6) ?? this.findSurfaceBelow(xL, footY);
     const yM = this.sampleWalkableColumn(xM, footY, 6) ?? this.findSurfaceBelow(xM, footY);
@@ -3289,7 +3250,7 @@ export class DestructibleTerrain {
               const dSq = ddx * ddx + ddy * ddy;
               if (dSq < bClosestSq) bClosestSq = dSq;
 
-              if (bx < 0 || bx > WORLD_W || by > WORLD_H) break;
+              if (bx < 0 || bx > this.worldW || by > WORLD_H) break;
               let stopped = false;
               if (by >= minObsY) {
                 for (let i = 0; i < containers.length; i++) {
@@ -3561,7 +3522,7 @@ export class DestructibleTerrain {
               }
             }
           }
-          if (sx < 0 || sx > WORLD_W || sy > WORLD_H) {
+          if (sx < 0 || sx > this.worldW || sy > WORLD_H) {
             terminated = true;
             break;
           }
@@ -3930,6 +3891,345 @@ export class DestructibleTerrain {
       angleDeg: Phaser.Math.Clamp(Math.round(sol.angleDeg + angleJitter), 4, 82),
       power01: Phaser.Math.Clamp(sol.power01 + powerJitter, 0.1, 0.99),
       blocked: sol.blocked,
+    };
+  }
+
+  /**
+   * Returns true if there is solid terrain directly overhead (e.g. inside a tunnel or underground pocket).
+   * A tank standing above ground on top of a tunnel roof has open sky above it and returns false.
+   */
+  public isPointUnderSolidCeiling(x: number, y: number, maxHeight = 220): boolean {
+    const startY = Math.max(0, Math.floor(y - 42));
+    const endY = Math.max(0, Math.floor(y - maxHeight));
+    const sampleXs = [x - 16, x, x + 16];
+    let coveredCols = 0;
+    for (const sx of sampleXs) {
+      const ix = Phaser.Math.Clamp(Math.round(sx), 0, this.worldW - 1);
+      let hitSolid = false;
+      for (let sy = startY; sy >= endY; sy -= 4) {
+        if (this.mask[sy * this.worldW + ix] !== 0) {
+          hitSolid = true;
+          break;
+        }
+      }
+      if (hitSolid) coveredCols++;
+    }
+    return coveredCols >= 2;
+  }
+
+  /**
+   * Checks if there is an unobstructed straight-line sight ray between two points.
+   */
+  public hasDirectLineOfSight(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    containers: ContainerBlock[],
+    supports: SupportBlock[],
+    armoredBlocks: ArmoredBlockEntity[],
+    barrierSegments: BarrierSegment[],
+  ): boolean {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 16) return true;
+    const steps = Math.max(4, Math.ceil(dist / 12));
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const sx = x0 + dx * t;
+      const sy = y0 + dy * t;
+      if (sy >= 0 && this.getMaterialAt(sx, sy) !== 0) return false;
+      for (let j = 0; j < barrierSegments.length; j++) {
+        const seg = barrierSegments[j];
+        if (seg.hp <= 0) continue;
+        if (Math.abs(sx - seg.x) <= seg.width * 0.5 && sy >= seg.y - seg.height && sy <= seg.y) return false;
+      }
+      for (let j = 0; j < armoredBlocks.length; j++) {
+        const ab = armoredBlocks[j];
+        if (ab.hp <= 0) continue;
+        if (Math.abs(sx - ab.x) <= ab.width * 0.5 && sy >= ab.y - ab.height && sy <= ab.y) return false;
+      }
+      for (let j = 0; j < containers.length; j++) {
+        const c = containers[j];
+        if (c.hp <= 0) continue;
+        if (Math.abs(sx - c.x) <= c.width * 0.5 && sy >= c.y - c.height && sy <= c.y) return false;
+      }
+      for (let j = 0; j < supports.length; j++) {
+        const s = supports[j];
+        if (s.hp <= 0) continue;
+        if (Math.abs(sx - s.x) <= s.width * 0.5 && sy >= s.y - s.height && sy <= s.y) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Simulates a candidate shot from the shooter's muzzle to guarantee it does not detonate
+   * on nearby cover, ceiling, or terrain and damage the firing tank (self-harm prevention).
+   */
+  public checkShotSelfHarm(
+    shooterX: number,
+    shooterY: number,
+    facing: 1 | -1,
+    angleDeg: number,
+    power01: number,
+    windAccel: number,
+    shellType: ShellType,
+    barrels: BarrelObstacle[],
+    containers: ContainerBlock[],
+    supports: SupportBlock[],
+    armoredBlocks: ArmoredBlockEntity[],
+    barrierSegments: BarrierSegment[],
+  ): { safe: boolean; impactDistFromShooter: number } {
+    const weapon = WEAPONS[shellType];
+    const selfHarmRadius = Math.max(115, weapon.splashMaxRange + 34);
+    const minV = MIN_LAUNCH_SPEED * weapon.speedMultiplier;
+    const maxV = MAX_LAUNCH_SPEED * weapon.speedMultiplier;
+    const speed = minV + (maxV - minV) * Phaser.Math.Clamp(power01, 0.08, 1);
+    const rad = Phaser.Math.DegToRad(angleDeg);
+    const pivotX = shooterX;
+    const pivotY = shooterY - 36;
+    let sx = pivotX + Math.cos(rad) * 56 * facing;
+    let sy = pivotY - Math.sin(rad) * 56;
+    let vx = Math.cos(rad) * speed * facing;
+    let vy = -Math.sin(rad) * speed;
+    const gEff = GRAVITY * weapon.gravityScale;
+    const wEff = windAccel * weapon.windFactor;
+    let penLeft = shellType === 'ap' ? weapon.penetrationBudget : 0;
+
+    const dt = 0.015;
+    for (let step = 0; step < 120; step++) {
+      const prevX = sx;
+      const prevY = sy;
+      vx += wEff * dt;
+      vy += gEff * dt;
+      sx += vx * dt;
+      sy += vy * dt;
+
+      if (sx < 0 || sx >= this.worldW || sy > WORLD_H) {
+        return { safe: true, impactDistFromShooter: Math.hypot(sx - shooterX, sy - (shooterY - 22)) };
+      }
+
+      const distFromShooter = Math.hypot(sx - shooterX, sy - (shooterY - 22));
+      if (distFromShooter > selfHarmRadius + 90 && step > 18) {
+        // Safely well clear of self-harm blast zone
+        return { safe: true, impactDistFromShooter: distFromShooter };
+      }
+
+      let hit = false;
+      if (sy >= 0 && this.getMaterialAt(sx, sy) !== 0) {
+        if (shellType === 'ap' && penLeft > 0) {
+          penLeft -= Math.hypot(sx - prevX, sy - prevY);
+          if (penLeft <= 0) hit = true;
+        } else {
+          hit = true;
+        }
+      }
+      if (!hit) {
+        for (let i = 0; i < barrels.length; i++) {
+          const b = barrels[i];
+          if (Math.abs(sx - b.x) < b.width * 0.52 && Math.abs(sy - (b.y - b.height * 0.5)) < b.height * 0.52) {
+            if (shellType === 'acid') {
+              hit = true;
+            }
+            // Non-acid ricochets off barrels; if barrel is right next to shooter, treat as unsafe
+            if (distFromShooter < selfHarmRadius * 0.85) {
+              hit = true;
+            }
+            break;
+          }
+        }
+      }
+      if (!hit) {
+        for (let i = 0; i < barrierSegments.length; i++) {
+          const seg = barrierSegments[i];
+          if (seg.hp <= 0) continue;
+          if (Math.abs(sx - seg.x) <= seg.width * 0.5 && sy >= seg.y - seg.height && sy <= seg.y) {
+            if (shellType === 'ap' && penLeft > 0) {
+              penLeft -= Math.min(95, seg.width * 0.85);
+              if (penLeft <= 0) hit = true;
+            } else {
+              hit = true;
+            }
+            break;
+          }
+        }
+      }
+      if (!hit) {
+        for (let i = 0; i < armoredBlocks.length; i++) {
+          const ab = armoredBlocks[i];
+          if (ab.hp <= 0) continue;
+          if (Math.abs(sx - ab.x) <= ab.width * 0.5 && sy >= ab.y - ab.height && sy <= ab.y) {
+            if (shellType === 'ap' && penLeft > 0) {
+              penLeft -= Math.min(82, Math.max(36, ab.width * 1.05));
+              if (penLeft <= 0) hit = true;
+            } else {
+              hit = true;
+            }
+            break;
+          }
+        }
+      }
+      if (!hit) {
+        for (let i = 0; i < containers.length; i++) {
+          const c = containers[i];
+          if (c.hp <= 0) continue;
+          if (Math.abs(sx - c.x) <= c.width * 0.5 && sy >= c.y - c.height && sy <= c.y) {
+            if (shellType === 'ap' && penLeft > 0) {
+              penLeft -= 40;
+              if (penLeft <= 0) hit = true;
+            } else {
+              hit = true;
+            }
+            break;
+          }
+        }
+      }
+      if (!hit) {
+        for (let i = 0; i < supports.length; i++) {
+          const s = supports[i];
+          if (s.hp <= 0) continue;
+          if (Math.abs(sx - s.x) <= s.width * 0.5 && sy >= s.y - s.height && sy <= s.y) {
+            if (shellType === 'ap' && penLeft > 0) {
+              penLeft -= 28;
+              if (penLeft <= 0) hit = true;
+            } else {
+              hit = true;
+            }
+            break;
+          }
+        }
+      }
+
+      if (hit) {
+        return {
+          safe: distFromShooter >= selfHarmRadius,
+          impactDistFromShooter: distFromShooter,
+        };
+      }
+    }
+
+    return { safe: true, impactDistFromShooter: 999 };
+  }
+
+  /**
+   * Evaluates a safe campaign AI shot that avoids self-harm and respects obstacles.
+   * Returns canFire=false if no safe non-self-harming trajectory is available.
+   */
+  public chooseSafeCampaignAiShot(
+    shooterX: number,
+    shooterY: number,
+    targetX: number,
+    targetY: number,
+    facing: 1 | -1,
+    barrels: BarrelObstacle[],
+    containers: ContainerBlock[],
+    turnNumber: number,
+    difficulty: AiDifficulty,
+    windAccel: number,
+    supports: SupportBlock[] = [],
+    armoredBlocks: ArmoredBlockEntity[] = [],
+    barrierSegments: BarrierSegment[] = [],
+  ): { canFire: boolean; weapon: ShellType; angleDeg: number; power01: number; blocked: boolean } {
+    const primary = this.chooseAiWeaponAndShot(
+      shooterX,
+      shooterY,
+      targetX,
+      targetY,
+      barrels,
+      containers,
+      turnNumber,
+      difficulty,
+      windAccel,
+      supports,
+      armoredBlocks,
+      barrierSegments,
+    );
+    const primaryCheck = this.checkShotSelfHarm(
+      shooterX,
+      shooterY,
+      facing,
+      primary.angleDeg,
+      primary.power01,
+      windAccel,
+      primary.weapon,
+      barrels,
+      containers,
+      supports,
+      armoredBlocks,
+      barrierSegments,
+    );
+    if (primaryCheck.safe && !primary.blocked) {
+      return { canFire: true, ...primary };
+    }
+
+    // Fallback: search candidate weapons & high/mid/low angles for any safe shot that doesn't self-harm
+    const candidateWeapons: ShellType[] = ['he', 'ap', 'scatter', 'acid'];
+    const candidateAngles = [18, 28, 38, 48, 58, 68, 76];
+    let bestSafe: { weapon: ShellType; angleDeg: number; power01: number; score: number; blocked: boolean } | null = null;
+
+    for (const w of candidateWeapons) {
+      for (const deg of candidateAngles) {
+        const evalRes = this.evaluateAiShot(
+          shooterX,
+          shooterY,
+          targetX,
+          targetY,
+          barrels,
+          containers,
+          difficulty === 'recruit' ? 0 : difficulty === 'veteran' ? windAccel * 0.55 : windAccel,
+          [deg],
+          true,
+          w,
+          supports,
+          armoredBlocks,
+          barrierSegments,
+        );
+        const safeCheck = this.checkShotSelfHarm(
+          shooterX,
+          shooterY,
+          facing,
+          evalRes.angleDeg,
+          evalRes.power01,
+          windAccel,
+          w,
+          barrels,
+          containers,
+          supports,
+          armoredBlocks,
+          barrierSegments,
+        );
+        if (!safeCheck.safe) continue;
+        if (evalRes.blocked && evalRes.bestScore > 420) continue;
+        if (!bestSafe || evalRes.bestScore < bestSafe.score) {
+          bestSafe = {
+            weapon: w,
+            angleDeg: evalRes.angleDeg,
+            power01: evalRes.power01,
+            score: evalRes.bestScore,
+            blocked: evalRes.blocked,
+          };
+        }
+      }
+    }
+
+    if (bestSafe) {
+      return {
+        canFire: true,
+        weapon: bestSafe.weapon,
+        angleDeg: bestSafe.angleDeg,
+        power01: bestSafe.power01,
+        blocked: bestSafe.blocked,
+      };
+    }
+
+    return {
+      canFire: false,
+      weapon: primary.weapon,
+      angleDeg: primary.angleDeg,
+      power01: primary.power01,
+      blocked: true,
     };
   }
 }
