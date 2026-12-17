@@ -12,7 +12,7 @@ import {
 import { WEAPONS } from './weapons';
 
 export const WORLD_W = 2048;
-export const CAMPAIGN_M1_WORLD_W = 4096;
+export const CAMPAIGN_M0_WORLD_W = 4096;
 export const WORLD_H = 1024;
 export const BEDROCK_Y = 946;
 export const GRAVITY = 520;
@@ -32,7 +32,7 @@ export const MAP_VARIANTS: MapVariantInfo[] = [
 ];
 
 export function getMapVariantName(id: MapVariantId): string {
-  if (id === 'campaign_m1') return 'BREACH THE PERIMETER';
+  if (id === 'campaign_m0') return 'BREACH THE PERIMETER';
   return MAP_VARIANTS.find((v) => v.id === id)?.name ?? 'SCRAP CANYON';
 }
 
@@ -99,7 +99,7 @@ const CHUNK_ROWS = WORLD_H / CHUNK_H; // 1
 export class DestructibleTerrain {
   private scene: Phaser.Scene;
   private worldW = WORLD_W;
-  private chunkCols = WORLD_W / CHUNK_W; // 8 for duel, 16 for campaign_m1
+  private chunkCols = WORLD_W / CHUNK_W; // 8 for duel, 16 for campaign_m0
   private mask: Uint8Array;
   private masterCanvas!: HTMLCanvasElement;
   private masterCtx!: CanvasRenderingContext2D;
@@ -279,7 +279,7 @@ export class DestructibleTerrain {
     this.seedOffset = seedOffset;
     this.variantId = variantOverride ?? MAP_VARIANTS[Math.abs(seedOffset) % MAP_VARIANTS.length].id;
 
-    const targetW = this.variantId === 'campaign_m1' ? CAMPAIGN_M1_WORLD_W : WORLD_W;
+    const targetW = this.variantId === 'campaign_m0' ? CAMPAIGN_M0_WORLD_W : WORLD_W;
     if (this.worldW !== targetW) {
       this.worldW = targetW;
       this.chunkCols = this.worldW / CHUNK_W;
@@ -397,8 +397,8 @@ export class DestructibleTerrain {
     this.supportSpecs = [];
     this.containerSpecs = [];
 
-    if (variant === 'campaign_m1') {
-      this.buildCampaignMission1(seedOffset);
+    if (variant === 'campaign_m0') {
+      this.buildCampaignMission0(seedOffset);
     } else if (variant === 'twin_gantries') {
       this.buildTwinGantries(seedOffset);
       this.enemySpawnXs = [this.enemySpawnX];
@@ -969,69 +969,58 @@ export class DestructibleTerrain {
     ];
   }
 
-  private buildCampaignMission1(seedOffset: number): void {
-    // 4096px wide tactical campaign map:
-    // [0..1340] Player staging zone -> [1360..1520] Breachable Perimeter Wall ->
-    // [1600] Enemy Territory Boundary -> [1600..3660] Defended Sector (2 enemy tanks + tunnels) ->
-    // [3680..3940] Extraction / Objective Zone
-    this.initRollingGround(692, seedOffset, 18, 8);
+  private buildCampaignMission0(seedOffset: number): void {
+    // 4096px wide tactical campaign tutorial & breach map:
+    // [0..462] Staging pad + Steep Dirt Barricade (88px step — blast with HE/Scatter) ->
+    // [462..710] Elevated dirt plateau & gentle ramp down ->
+    // [710..1040] Collapsible Support + Container station (x = 890) ->
+    // [1040..1360] Steel Ricochet Barrel station (x = 1220 — melt with Acid [4]) ->
+    // [1360..1760] Armored Shield (x = 1520) + Breachable Perimeter Wall (x = 1620 — pierce with AP [3]) ->
+    // [1780] Enemy Territory Boundary -> [1780..3660] Defended Sector (2 enemy tanks + tunnels) ->
+    // [3680..3980] Extraction / Objective Zone (x = 3820)
+    this.initRollingGround(696, seedOffset, 16, 7);
 
     // 1. Player staging area (left)
-    this.flattenGroundSpan(90, 440, 688, 52);
-    this.playerSpawnX = 280;
+    this.flattenGroundSpan(60, 452, 708, 24);
+    this.playerSpawnX = 200;
 
-    // Friendly staging overpass tunnel
-    const startTunX0 = 560;
-    const startTunX1 = 730;
-    const startFloor = 688;
-    this.flattenGroundSpan(startTunX0 - 60, startTunX1 + 60, startFloor, 40);
+    // 1b. Steep Dirt Barricade: 88px vertical step from y=708 up to y=620 over 10px
+    // Too tall/steep for tank treads (maxStep=28, maxClimbUp=62); must be blasted into a ramp
+    this.flattenGroundSpan(462, 545, 620, 10);
 
-    // Approach courtyard before the perimeter wall
-    this.flattenGroundSpan(820, 1260, 704, 42);
-
-    // 2. Breachable Perimeter Wall pad (x = 1320..1560)
-    const wallX = 1420;
+    // 2. Tutorial Approach Courtyard + Perimeter Wall pad
+    const wallX = 1620;
     const wallFloor = 700;
-    this.flattenGroundSpan(1290, 1590, wallFloor, 36);
+    this.flattenGroundSpan(620, 1740, wallFloor, 65);
 
-    // 3. Enemy territory entry + short overpass tunnel (x = 1860..2040)
+    // 3. Enemy territory entry + short overpass tunnel (x = 2000..2180)
     // Gentle ramps allow driving through the tunnel (hidden underground) or fighting near/over it
-    const shortTunX0 = 1860;
-    const shortTunX1 = 2040;
+    const shortTunX0 = 2000;
+    const shortTunX1 = 2180;
     const shortFloor = 696;
-    this.flattenGroundSpan(1610, 2140, shortFloor, 44);
+    this.flattenGroundSpan(1760, 2260, shortFloor, 40);
 
     // Forward defense courtyard + Defender 1 raised terrace
-    this.flattenGroundSpan(2180, 2340, 706, 28);
-    this.flattenGroundSpan(2390, 2610, 672, 38);
+    this.flattenGroundSpan(2280, 2420, 706, 26);
+    this.flattenGroundSpan(2460, 2680, 672, 38);
 
-    // Mid-sector bunker tunnel (x = 2780..3080)
-    const midTunX0 = 2780;
-    const midTunX1 = 3080;
+    // Mid-sector bunker tunnel (x = 2820..3120)
+    const midTunX0 = 2820;
+    const midTunX1 = 3120;
     const midFloor = 716;
     const midRamp = 62;
     this.carveGroundDipWithRamps(midTunX0, midTunX1, midFloor, midRamp);
 
     // Defender 2 elevated garrison ridge
-    this.flattenGroundSpan(3270, 3560, 660, 44);
+    this.flattenGroundSpan(3280, 3580, 660, 44);
 
     // 4. Designated Extraction / Objective Zone pad (far right)
-    this.flattenGroundSpan(3670, 3980, 676, 42);
+    this.flattenGroundSpan(3680, 3980, 676, 42);
 
-    this.enemySpawnXs = [2480, 3420];
+    this.enemySpawnXs = [2550, 3440];
     this.enemySpawnX = this.enemySpawnXs[0];
 
     this.tunnels = [
-      {
-        x0: startTunX0,
-        x1: startTunX1,
-        floorY: startFloor,
-        ceilingY: startFloor - 114,
-        archRise: 12,
-        roofTopY: startFloor - 166,
-        kind: 'overpass',
-        rampWidth: 0,
-      },
       {
         x0: shortTunX0,
         x1: shortTunX1,
@@ -1066,55 +1055,53 @@ export class DestructibleTerrain {
 
     this.towers = [
       {
-        x: Math.round((startTunX0 + startTunX1) * 0.5),
+        x: Math.round((shortTunX0 + shortTunX1) * 0.5),
         width: 62,
         baseY: this.tunnels[0].roofTopY,
-        height: 175,
+        height: 165,
         style: 'smokestack',
       },
       {
         x: Math.round((midTunX0 + midTunX1) * 0.5),
         width: 78,
-        baseY: this.tunnels[2].roofTopY,
+        baseY: this.tunnels[1].roofTopY,
         height: 205,
         style: 'gantry',
       },
     ];
 
-    // Collapsible trestle supports in courtyards
+    // Collapsible trestle supports: Tutorial Station 2 (x = 890) + Enemy sector supports
     this.supportSpecs = [
-      { x: 1030, tier: 0, width: 96, height: 58 },
-      { x: 2260, tier: 0, width: 96, height: 58 },
-      { x: 2850, tier: 0, width: 88, height: 50, startY: 220 },
-      { x: 3010, tier: 0, width: 88, height: 50, startY: 220 },
+      { x: 890, tier: 0, width: 96, height: 60 },
+      { x: 2350, tier: 0, width: 96, height: 58 },
+      { x: 2890, tier: 0, width: 88, height: 50, startY: 220 },
+      { x: 3050, tier: 0, width: 88, height: 50, startY: 220 },
     ];
 
-    // Containers forming approach cover, wall reinforcements, and enemy barricades
+    // Containers: Tutorial Station 2 atop support (x = 890) + Enemy sector barricades
     this.containerSpecs = [
-      { x: 1030, tier: 0, variant: 'rust' },
-      { x: 1538, tier: 0, variant: 'slate' },
-      { x: 2260, tier: 0, variant: 'slate' },
-      { x: 2850, tier: 0, variant: 'rust', startY: 220 },
-      { x: 3010, tier: 0, variant: 'slate', startY: 220 },
-      { x: 3250, tier: 0, variant: 'rust' },
+      { x: 890, tier: 0, variant: 'rust' },
+      { x: 2350, tier: 0, variant: 'slate' },
+      { x: 2890, tier: 0, variant: 'rust', startY: 220 },
+      { x: 3050, tier: 0, variant: 'slate', startY: 220 },
+      { x: 3260, tier: 0, variant: 'rust' },
     ];
 
-    // Armored fortification blocks flanking the breach wall + cap atop wall + defender shield
+    // Armored fortification blocks: Tutorial Station 4 shield (x = 1520) + wall cap + defender bunker
     this.armoredBlocks = [
-      { x: wallX - 88, y: wallFloor, width: 46, height: 96, style: 'shield', tier: 0, startY: 500 },
+      { x: wallX - 100, y: wallFloor, width: 46, height: 96, style: 'shield', tier: 0, startY: 500 },
       { x: wallX, y: 460, width: 112, height: 28, style: 'cap', tier: 2, onBarrier: true },
-      { x: 3250, y: 660, width: 52, height: 64, style: 'bunker', tier: 1, startY: 420 },
+      { x: 3260, y: 660, width: 52, height: 64, style: 'bunker', tier: 1, startY: 420 },
     ];
 
-    // Steel ricochet barrels placed along the route and cover tops
+    // Steel ricochet barrels: Tutorial Station 3 on ground (x = 1220) + Enemy sector cover tops
     this.barrelSpots = [
-      { x: 1030, startY: 200 },
-      { x: 1538, startY: 200 },
-      { x: 1950, startY: 200 },
-      { x: 2260, startY: 200 },
-      { x: 2850, startY: 200 },
-      { x: 3010, startY: 200 },
-      { x: 3250, startY: 200 },
+      { x: 1220, startY: 540 },
+      { x: 2090, startY: 200 },
+      { x: 2350, startY: 200 },
+      { x: 2890, startY: 200 },
+      { x: 3050, startY: 200 },
+      { x: 3260, startY: 200 },
     ];
   }
 

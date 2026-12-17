@@ -161,6 +161,10 @@ export class GameHud {
   private objectiveTitleEl!: HTMLElement;
   private objectiveTextEl!: HTMLElement;
   private lastObjectiveKey = '';
+  private tutorialHintEl!: HTMLElement;
+  private tutorialHintTagEl!: HTMLElement;
+  private tutorialHintTextEl!: HTMLElement;
+  private lastTutorialHintKey = '';
 
   private bgmMuteBtn!: HTMLButtonElement;
   private muteBtn!: HTMLButtonElement;
@@ -218,6 +222,7 @@ export class GameHud {
   private modeButtons!: Record<GameMode, HTMLButtonElement>;
   private campaignBriefEl!: HTMLElement;
   private startBtn!: HTMLButtonElement;
+  private lightingSectionEl!: HTMLElement;
   private dayModeBtn!: HTMLButtonElement;
   private nightModeBtn!: HTMLButtonElement;
   private diffSectionEl!: HTMLElement;
@@ -556,11 +561,26 @@ export class GameHud {
     this.weatherBadgeEl.append(weatherLeft, this.weatherRoundsEl);
 
     this.objectiveBarEl = this.el('div', 'hud-objective-bar hud-hidden');
-    this.objectiveTitleEl = this.el('div', 'hud-objective-title', 'MISSION 1  •  BREACH THE PERIMETER');
+    this.objectiveTitleEl = this.el('div', 'hud-objective-title', 'MISSION 0  •  TUTORIAL: BREACH THE PERIMETER');
     this.objectiveTextEl = this.el('div', 'hud-objective-text', 'BREACH THE WALL & ENTER ENEMY TERRITORY');
     this.objectiveBarEl.append(this.objectiveTitleEl, this.objectiveTextEl);
 
-    centerCluster.append(this.turnBannerEl, this.windBadgeEl, this.weatherBadgeEl, this.objectiveBarEl);
+    this.tutorialHintEl = this.el('div', 'hud-tutorial-hint hud-hidden');
+    this.tutorialHintTagEl = this.el('div', 'hud-tutorial-tag', 'TUTORIAL 1/4  •  DIRT BARRICADE');
+    this.tutorialHintTextEl = this.el(
+      'div',
+      'hud-tutorial-text',
+      'Too steep to drive over! Blast the dirt step with Explosive [1] or Scatter [2] to climb through.',
+    );
+    this.tutorialHintEl.append(this.tutorialHintTagEl, this.tutorialHintTextEl);
+
+    centerCluster.append(
+      this.turnBannerEl,
+      this.windBadgeEl,
+      this.weatherBadgeEl,
+      this.objectiveBarEl,
+      this.tutorialHintEl,
+    );
 
     // Right Cluster: Enemy Plate + Audio/Pause Buttons
     const rightCluster = this.el('div', 'hud-right');
@@ -828,7 +848,7 @@ export class GameHud {
     this.modeButtons = {} as GameHud['modeButtons'];
     const modeDefs: { id: GameMode; title: string; sub: string }[] = [
       { id: '1p', title: '1P VS AI', sub: 'SKIRMISH DUEL' },
-      { id: 'campaign', title: 'CAMPAIGN', sub: 'MISSION 1' },
+      { id: 'campaign', title: 'CAMPAIGN', sub: 'MISSION 0' },
       { id: '2p', title: '2P LOCAL', sub: 'PASS & PLAY' },
     ];
     for (const m of modeDefs) {
@@ -848,16 +868,18 @@ export class GameHud {
 
     this.campaignBriefEl = this.el('div', 'campaign-brief-box hud-hidden');
     this.campaignBriefEl.append(
-      this.el('div', 'campaign-brief-head', 'MISSION 1: BREACH THE PERIMETER'),
+      this.el('div', 'campaign-brief-head', 'MISSION 0 — TUTORIAL: BREACH THE PERIMETER'),
+      this.el('div', 'campaign-brief-meta', 'DAYTIME  •  RECRUIT AI  •  NO TURN TIMER  •  NO ACID RAIN'),
       this.el(
         'div',
         'campaign-brief-body',
-        'Breach the perimeter wall, enter enemy territory, and reach the extraction zone. No turn timer • No acid rain.',
+        'Hands-on training mission: learn each shell & structure, breach the perimeter wall, and reach extraction.',
       ),
     );
     titleCard.appendChild(this.campaignBriefEl);
 
     const lightingGrid = this.el('div', 'lighting-grid');
+    this.lightingSectionEl = lightingGrid;
     this.dayModeBtn = this.el('button', 'choice-btn');
     this.dayModeBtn.type = 'button';
     this.dayModeBtn.append(
@@ -866,6 +888,7 @@ export class GameHud {
     );
     this.dayModeBtn.addEventListener('pointerdown', (ev) => {
       ev.stopPropagation();
+      if (this.selectedMode === 'campaign') return;
       this.setNightMode(false);
       this.cb.onSelectNightMode(false);
     });
@@ -878,6 +901,7 @@ export class GameHud {
     );
     this.nightModeBtn.addEventListener('pointerdown', (ev) => {
       ev.stopPropagation();
+      if (this.selectedMode === 'campaign') return;
       this.setNightMode(true);
       this.cb.onSelectNightMode(true);
     });
@@ -896,6 +920,7 @@ export class GameHud {
       btn.append(this.el('span', 'choice-title', info.label), this.el('span', 'choice-sub', info.sub));
       btn.addEventListener('pointerdown', (ev) => {
         ev.stopPropagation();
+        if (this.selectedMode === 'campaign') return;
         this.setDifficulty(diff);
         this.cb.onSelectDifficulty(diff);
       });
@@ -2025,10 +2050,11 @@ export class GameHud {
       btn.style.background = active ? colors[id] : 'rgba(42, 33, 27, 0.92)';
     }
     this.campaignBriefEl?.classList.toggle('hud-hidden', !isCampaign);
-    this.diffSectionEl.classList.toggle('hud-hidden', is2p);
+    this.lightingSectionEl?.classList.toggle('hud-hidden', isCampaign);
+    this.diffSectionEl.classList.toggle('hud-hidden', is2p || isCampaign);
     this.p2SectionEl.classList.toggle('hud-hidden', !is2p);
     if (this.startBtn) {
-      this.startBtn.textContent = isCampaign ? 'START MISSION 1' : 'START BATTLE';
+      this.startBtn.textContent = isCampaign ? 'START MISSION 0' : 'START BATTLE';
     }
   }
 
@@ -2397,6 +2423,21 @@ export class GameHud {
       }
     }
 
+    // Contextual Tutorial Hint Banner (Mission 0 approach)
+    const hint = showObj ? (campaignState?.tutorialHint ?? null) : null;
+    const hintKey = hint ? `1:${hint.id}:${hint.accent}:${hint.tag}:${hint.text}` : '0';
+    if (this.lastTutorialHintKey !== hintKey) {
+      this.lastTutorialHintKey = hintKey;
+      this.tutorialHintEl.classList.toggle('hud-hidden', !hint);
+      if (hint) {
+        this.tutorialHintTagEl.textContent = hint.tag;
+        this.tutorialHintTextEl.textContent = hint.text;
+        this.tutorialHintEl.classList.toggle('accent-cyan', hint.accent === 'cyan');
+        this.tutorialHintEl.classList.toggle('accent-acid', hint.accent === 'acid');
+        this.tutorialHintEl.classList.toggle('accent-alert', hint.accent === 'alert');
+      }
+    }
+
     if (this.lastPeekVisible !== peekState.visible) {
       this.lastPeekVisible = peekState.visible;
       this.peekBtn.classList.toggle('hud-hidden', !peekState.visible);
@@ -2510,8 +2551,10 @@ export class GameHud {
         const p1Won = stats.winner === 'player';
         const p2Won = stats.winner === 'enemy';
 
+        const missionId = campaignState?.missionId ?? 0;
+
         if (isCampaign) {
-          this.goTitleEl.textContent = p1Won ? 'MISSION 1 COMPLETE' : 'MISSION FAILED';
+          this.goTitleEl.textContent = p1Won ? `MISSION ${missionId} COMPLETE` : 'MISSION FAILED';
           this.goTitleEl.style.color = p1Won ? '#a9e667' : '#e46958';
           this.goSubtitleEl.textContent = p1Won
             ? 'PERIMETER BREACHED  •  EXTRACTION ZONE REACHED'
@@ -2536,7 +2579,7 @@ export class GameHud {
         const p1Acc = stats.playerShots > 0 ? `${Math.round((stats.playerDirectHits / stats.playerShots) * 100)}%` : '—';
         const p2Acc = stats.p2Shots > 0 ? `${Math.round((stats.p2DirectHits / stats.p2Shots) * 100)}%` : '—';
         const modeLabel = isCampaign
-          ? `CAMPAIGN M1 (${diffLabel})`
+          ? `CAMPAIGN M${missionId} (${diffLabel})`
           : is2p
             ? '2P LOCAL'
             : `1P VS AI (${diffLabel})`;

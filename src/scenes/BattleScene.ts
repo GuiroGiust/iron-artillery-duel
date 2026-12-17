@@ -38,6 +38,7 @@ import {
   BarrierSegment,
   CampaignDebugState,
   CampaignHudState,
+  CampaignMissionConfig,
   ContainerBlock,
   GameDebugState,
   GameMode,
@@ -50,6 +51,7 @@ import {
   TankCustomization,
   TankState,
   TurnPhase,
+  TutorialHintState,
   WeatherState,
   WindState,
 } from '../types';
@@ -77,12 +79,28 @@ const SUPPORT_TEX_BODY_H = 248;
 
 const ARMORED_BLOCK_MAX_HP = 95;
 const BARRIER_SEG_MAX_HP = 85;
-const CAMPAIGN_M1_BARRIER_SEG_HP = 65;
+const CAMPAIGN_M0_BARRIER_SEG_HP = 65;
 
-const CAMPAIGN_M1_TERRITORY_X = 1600;
-const CAMPAIGN_M1_OBJECTIVE_X = 3800;
-const CAMPAIGN_M1_OBJECTIVE_RADIUS = 100;
+const CAMPAIGN_M0_DIRT_STEP_X = 460;
+const CAMPAIGN_M0_SUPPORT_X = 890;
+const CAMPAIGN_M0_BARREL_X = 1220;
+const CAMPAIGN_M0_ARMOR_X = 1520;
+const CAMPAIGN_M0_TERRITORY_X = 1780;
+const CAMPAIGN_M0_OBJECTIVE_X = 3820;
+const CAMPAIGN_M0_OBJECTIVE_RADIUS = 100;
 const CAMPAIGN_MAX_ENEMY_SIGHT_RANGE = 1150;
+
+const CAMPAIGN_MISSIONS: Record<number, CampaignMissionConfig> = {
+  0: {
+    missionId: 0,
+    title: 'TUTORIAL: BREACH THE PERIMETER',
+    mapVariant: 'campaign_m0',
+    isNight: false,
+    difficulty: 'recruit',
+    noTurnTimer: true,
+    noAcidRain: true,
+  },
+};
 
 const WIND_ACCEL_MAX = 105; // px/s^2 (~24 MPH)
 
@@ -221,8 +239,10 @@ export class BattleScene extends Phaser.Scene {
   private phase: TurnPhase = 'title';
   private gameMode: GameMode = '1p';
   private nightMode = false;
+  private skirmishNightMode = false;
   private activePlayer: 'player' | 'enemy' = 'player';
   private difficulty: AiDifficulty = 'veteran';
+  private skirmishDifficulty: AiDifficulty = 'veteran';
   private selectedWeapon: ShellType = 'he';
   private p1SelectedWeapon: ShellType = 'he';
   private p2SelectedWeapon: ShellType = 'he';
@@ -271,14 +291,15 @@ export class BattleScene extends Phaser.Scene {
   private destroyedTankIds = new Set<'player' | 'enemy'>();
   private destroyedTanks = new Set<TankState>();
 
-  // Campaign Mode (Mission 1+) state
+  // Campaign Mode (Mission 0+) state
+  private currentCampaignMissionId = 0;
   private campaignEnemies: TankState[] = [];
   private campaignEnemyVis: TankVisual[] = [];
   private activeEnemyIndex = 0;
-  private campaignTerritoryX = CAMPAIGN_M1_TERRITORY_X;
+  private campaignTerritoryX = CAMPAIGN_M0_TERRITORY_X;
   private campaignTerritoryEntered = false;
-  private campaignObjectiveX = CAMPAIGN_M1_OBJECTIVE_X;
-  private campaignObjectiveRadius = CAMPAIGN_M1_OBJECTIVE_RADIUS;
+  private campaignObjectiveX = CAMPAIGN_M0_OBJECTIVE_X;
+  private campaignObjectiveRadius = CAMPAIGN_M0_OBJECTIVE_RADIUS;
   private campaignObjectiveReached = false;
   private campaignMarkersGfx?: Phaser.GameObjects.Container;
   private campaignBeaconGfx?: Phaser.GameObjects.Graphics;
@@ -532,10 +553,10 @@ export class BattleScene extends Phaser.Scene {
     this.campaignEnemies = [];
     this.campaignEnemyVis = [];
     this.activeEnemyIndex = 0;
-    this.campaignTerritoryX = CAMPAIGN_M1_TERRITORY_X;
+    this.campaignTerritoryX = CAMPAIGN_M0_TERRITORY_X;
     this.campaignTerritoryEntered = false;
-    this.campaignObjectiveX = CAMPAIGN_M1_OBJECTIVE_X;
-    this.campaignObjectiveRadius = CAMPAIGN_M1_OBJECTIVE_RADIUS;
+    this.campaignObjectiveX = CAMPAIGN_M0_OBJECTIVE_X;
+    this.campaignObjectiveRadius = CAMPAIGN_M0_OBJECTIVE_RADIUS;
     this.campaignObjectiveReached = false;
     this.campaignBeaconPulse = 0;
     this.campaignEnemyEvalInfo = [];
@@ -770,15 +791,13 @@ export class BattleScene extends Phaser.Scene {
         onStartGame: () => this.startGame(),
         onPlayAgain: () => this.restartMatch(),
         onSelectMode: (mode) => this.setMode(mode),
-        onSelectNightMode: (nightMode) => this.setNightMode(nightMode),
+        onSelectNightMode: (nightMode) => {
+          if (this.isCampaignMode()) return;
+          this.setNightMode(nightMode);
+        },
         onSelectDifficulty: (diff) => {
-          this.difficulty = diff;
-          this.stats.difficulty = diff;
-          this.audio.unlockAndStartAmbience();
-          this.audio.playSfx('turret_click', 0.4, 1.0);
-          if (diff === 'ace') {
-            this.recordHardDifficultySelection();
-          }
+          if (this.isCampaignMode()) return;
+          this.setDifficulty(diff);
         },
         onCustomizationChanged: (custom) => {
           this.customizationTouched = true;
@@ -990,7 +1009,7 @@ export class BattleScene extends Phaser.Scene {
         return;
       }
       if (this.screen === 'title') {
-        if (!ev.repeat && (ev.key === 'n' || ev.key === 'N')) {
+        if (!ev.repeat && !this.isCampaignMode() && (ev.key === 'n' || ev.key === 'N')) {
           this.setNightMode(!this.nightMode);
           return;
         }
@@ -1098,8 +1117,12 @@ export class BattleScene extends Phaser.Scene {
     return this.gameMode === 'campaign';
   }
 
+  private getCurrentCampaignMission(): CampaignMissionConfig {
+    return CAMPAIGN_MISSIONS[this.currentCampaignMissionId] ?? CAMPAIGN_MISSIONS[0];
+  }
+
   private isTurnTimerDisabled(): boolean {
-    return this.isCampaignMode();
+    return this.isCampaignMode() && this.getCurrentCampaignMission().noTurnTimer;
   }
 
   private getTankVisual(tank: TankState): TankVisual | undefined {
@@ -1125,8 +1148,149 @@ export class BattleScene extends Phaser.Scene {
     return { tank: this.campaignEnemies[bestIdx], vis: this.campaignEnemyVis[bestIdx], index: bestIdx };
   }
 
+  private getCampaignTutorialHint(): TutorialHintState | null {
+    if (
+      !this.isCampaignMode() ||
+      this.currentCampaignMissionId !== 0 ||
+      this.screen !== 'playing' ||
+      this.campaignTerritoryEntered ||
+      this.campaignObjectiveReached
+    ) {
+      return null;
+    }
+
+    const px = this.player.x;
+    const weapon = this.selectedWeapon;
+
+    // Station 1: Steep Dirt Barricade (x = 460)
+    if (px < CAMPAIGN_M0_DIRT_STEP_X + 24) {
+      if (weapon === 'acid') {
+        return {
+          id: 'dirt_acid_warn',
+          tag: 'TUTORIAL 1/4  •  DIRT BARRICADE',
+          text: 'Acid [4] barely dents dirt! Switch to Explosive [1] or Scatter [2] to blast a climbable ramp.',
+          accent: 'acid',
+        };
+      }
+      if (weapon === 'ap') {
+        return {
+          id: 'dirt_ap_tip',
+          tag: 'TUTORIAL 1/4  •  DIRT BARRICADE',
+          text: 'Piercing [3] bores narrow holes. Use Explosive [1] or Scatter [2] to carve a wide ramp.',
+          accent: 'cyan',
+        };
+      }
+      return {
+        id: 'dirt_step',
+        tag: 'TUTORIAL 1/4  •  DIRT BARRICADE',
+        text: 'Too steep to drive over! Blast the dirt step with Explosive [1] or Scatter [2] to climb through.',
+        accent: 'amber',
+      };
+    }
+
+    // Station 2: Collapsible Support + Container (x = 890)
+    if (px < CAMPAIGN_M0_SUPPORT_X + 70) {
+      let supportAlive = false;
+      for (let i = 0; i < this.supports.length; i++) {
+        const s = this.supports[i];
+        if (s.hp > 0 && Math.abs(s.x - CAMPAIGN_M0_SUPPORT_X) < 110) {
+          supportAlive = true;
+          break;
+        }
+      }
+      if (supportAlive) {
+        return {
+          id: 'support_intact',
+          tag: 'TUTORIAL 2/4  •  COLLAPSIBLE SUPPORT',
+          text: 'Shoot the trestle support underneath — destroying it drops the heavy container above.',
+          accent: 'amber',
+        };
+      }
+
+      let containerAlive = false;
+      for (let i = 0; i < this.containers.length; i++) {
+        const c = this.containers[i];
+        if (c.hp > 0 && Math.abs(c.x - CAMPAIGN_M0_SUPPORT_X) < 110) {
+          containerAlive = true;
+          break;
+        }
+      }
+      if (containerAlive) {
+        return {
+          id: 'container_dropped',
+          tag: 'TUTORIAL 2/4  •  CONTAINER DROPPED',
+          text: 'Support collapsed & container dropped! Clear it with Explosive [1] or Piercing [3].',
+          accent: 'amber',
+        };
+      }
+    }
+
+    // Station 3: Steel Ricochet Barrel (x = 1220)
+    if (px < CAMPAIGN_M0_BARREL_X + 65) {
+      let barrelAlive = false;
+      for (let i = 0; i < this.barrels.length; i++) {
+        const b = this.barrels[i];
+        if (Math.abs(b.x - CAMPAIGN_M0_BARREL_X) < 120) {
+          barrelAlive = true;
+          break;
+        }
+      }
+      if (barrelAlive) {
+        if (weapon === 'acid') {
+          return {
+            id: 'barrel_acid_ready',
+            tag: 'TUTORIAL 3/4  •  STEEL BARREL',
+            text: 'Acid [4] armed! Fire at the steel barrel to melt it cleanly out of your path.',
+            accent: 'acid',
+          };
+        }
+        return {
+          id: 'barrel_ricochet',
+          tag: 'TUTORIAL 3/4  •  STEEL BARREL',
+          text: 'Standard shells ricochet off steel barrels! Switch to Acid [4] to melt it cleanly.',
+          accent: 'acid',
+        };
+      }
+    }
+
+    // Station 4: Armored Shield (x = 1520) & Outer Perimeter Wall (x = 1620)
+    let armorIntact = false;
+    for (let i = 0; i < this.armoredBlocks.length; i++) {
+      const ab = this.armoredBlocks[i];
+      if (ab.hp > 0 && Math.abs(ab.x - CAMPAIGN_M0_ARMOR_X) < 130) {
+        armorIntact = true;
+        break;
+      }
+    }
+    const wallIntact = this.terrain.getBarrierIntegrityPct(this.barrierSegments) > 0;
+    if (armorIntact || wallIntact) {
+      if (weapon === 'ap') {
+        return {
+          id: 'armor_ap_ready',
+          tag: 'TUTORIAL 4/4  •  ARMORED WALL',
+          text: 'Piercing [3] armed! Punch cleanly through the armored shield and outer perimeter wall.',
+          accent: 'cyan',
+        };
+      }
+      return {
+        id: 'armor_switch',
+        tag: 'TUTORIAL 4/4  •  ARMORED WALL',
+        text: 'Heavy armor resists regular blasts. Switch to Piercing [3] to punch through the shield & wall.',
+        accent: 'cyan',
+      };
+    }
+
+    return {
+      id: 'breach_ready',
+      tag: 'PERIMETER BREACHED',
+      text: 'Path clear! Drive past the red marker to enter Enemy Territory — defenders activate on entry.',
+      accent: 'alert',
+    };
+  }
+
   private getCampaignHudState(): CampaignHudState | null {
     if (!this.isCampaignMode()) return null;
+    const mission = this.getCurrentCampaignMission();
     const total = this.campaignEnemies.length;
     let alive = 0;
     for (let i = 0; i < total; i++) {
@@ -1149,20 +1313,22 @@ export class BattleScene extends Phaser.Scene {
     }
     return {
       active: true,
-      missionId: 1,
-      missionTitle: 'BREACH THE PERIMETER',
+      missionId: mission.missionId,
+      missionTitle: mission.title,
       objectiveText,
       territoryEntered: this.campaignTerritoryEntered,
       objectiveReached: this.campaignObjectiveReached,
       enemiesAlive: alive,
       enemiesTotal: total,
-      noTurnTimer: true,
-      noAcidRain: true,
+      noTurnTimer: mission.noTurnTimer,
+      noAcidRain: mission.noAcidRain,
+      tutorialHint: this.getCampaignTutorialHint(),
     };
   }
 
   private getCampaignDebugState(): CampaignDebugState | null {
     if (!this.isCampaignMode()) return null;
+    const mission = this.getCurrentCampaignMission();
     let alive = 0;
     const enemies = this.campaignEnemies.map((e, idx) => {
       const isAlive = e.hp > 0;
@@ -1179,18 +1345,21 @@ export class BattleScene extends Phaser.Scene {
       };
     });
     return {
-      missionId: 1,
-      missionTitle: 'BREACH THE PERIMETER',
+      missionId: mission.missionId,
+      missionTitle: mission.title,
+      isNight: mission.isNight,
+      difficulty: mission.difficulty,
       worldWidth: this.getWorldWidth(),
       territoryX: this.campaignTerritoryX,
       territoryEntered: this.campaignTerritoryEntered,
       objectiveX: this.campaignObjectiveX,
       objectiveReached: this.campaignObjectiveReached,
-      noTurnTimer: true,
-      noAcidRain: true,
+      noTurnTimer: mission.noTurnTimer,
+      noAcidRain: mission.noAcidRain,
       enemiesAlive: alive,
       enemiesTotal: this.campaignEnemies.length,
       enemies,
+      tutorialHint: this.getCampaignTutorialHint(),
     };
   }
 
@@ -1434,20 +1603,31 @@ export class BattleScene extends Phaser.Scene {
     const prevMode = this.gameMode;
     this.gameMode = mode;
     this.stats.mode = mode;
+
+    if (mode === 'campaign') {
+      const mission = this.getCurrentCampaignMission();
+      this.applyNightMode(mission.isNight, false);
+      this.applyDifficulty(mission.difficulty);
+    } else if (prevMode === 'campaign') {
+      this.applyNightMode(this.skirmishNightMode, false);
+      this.applyDifficulty(this.skirmishDifficulty);
+    }
+
     if (!this.isAcidRainAllowed()) {
       this.acidRainRoundsLeft = 0;
       this.pendingAcidRainTarget = null;
     }
 
     if (this.screen === 'title' && prevMode !== mode && this.terrain) {
-      if (mode === 'campaign' && this.currentVariant !== 'campaign_m1') {
-        this.currentVariant = 'campaign_m1';
+      const missionVariant = this.getCurrentCampaignMission().mapVariant;
+      if (mode === 'campaign' && this.currentVariant !== missionVariant) {
+        this.currentVariant = missionVariant;
         this.clearDynamicObjects();
         this.init();
         this.gameMode = mode;
         this.stats.mode = mode;
         this.setupBattlefield();
-      } else if (mode !== 'campaign' && this.currentVariant === 'campaign_m1') {
+      } else if (mode !== 'campaign' && this.currentVariant === missionVariant) {
         this.currentVariant = this.pickRandomVariant();
         this.clearDynamicObjects();
         this.init();
@@ -1460,12 +1640,13 @@ export class BattleScene extends Phaser.Scene {
     this.applyRightTankAppearance();
     if (this.hud) {
       this.hud.setMode(mode);
+      this.hud.setMapName(this.terrain.getMapName());
     }
     this.audio.unlockAndStartAmbience();
     this.audio.playSfx('turret_click', 0.4, mode === '2p' ? 1.08 : mode === 'campaign' ? 1.02 : 0.96);
   }
 
-  private setNightMode(nightMode: boolean): void {
+  private applyNightMode(nightMode: boolean, playSfx: boolean): void {
     this.nightMode = nightMode;
     this.stats.nightMode = nightMode;
     if (!nightMode) {
@@ -1487,8 +1668,17 @@ export class BattleScene extends Phaser.Scene {
     if (this.hud) {
       this.hud.setNightMode(nightMode);
     }
-    this.audio.unlockAndStartAmbience();
-    this.audio.playSfx('turret_click', 0.4, nightMode ? 0.84 : 1.12);
+    if (playSfx) {
+      this.audio.unlockAndStartAmbience();
+      this.audio.playSfx('turret_click', 0.4, nightMode ? 0.84 : 1.12);
+    }
+  }
+
+  private setNightMode(nightMode: boolean): void {
+    if (!this.isCampaignMode()) {
+      this.skirmishNightMode = nightMode;
+    }
+    this.applyNightMode(nightMode, true);
   }
 
   private clampTextureVerticalWrap(key: string): void {
@@ -1541,17 +1731,24 @@ export class BattleScene extends Phaser.Scene {
     this.audio?.playSfx('ricochet', 0.22, 1.55 + Math.random() * 0.3);
   }
 
-  private setDifficulty(diff: AiDifficulty): void {
+  private applyDifficulty(diff: AiDifficulty): void {
     this.difficulty = diff;
     this.stats.difficulty = diff;
     if (!this.isAcidRainAllowed()) {
       this.acidRainRoundsLeft = 0;
       this.pendingAcidRainTarget = null;
     }
-    this.hud.setDifficulty(diff);
+    this.hud?.setDifficulty(diff);
+  }
+
+  private setDifficulty(diff: AiDifficulty): void {
+    if (!this.isCampaignMode()) {
+      this.skirmishDifficulty = diff;
+    }
+    this.applyDifficulty(diff);
     this.audio.unlockAndStartAmbience();
     this.audio.playSfx('turret_click', 0.4, 1.0);
-    if (diff === 'ace' && this.screen === 'title') {
+    if (diff === 'ace' && this.screen === 'title' && !this.isCampaignMode()) {
       this.recordHardDifficultySelection();
     }
   }
@@ -2486,7 +2683,10 @@ export class BattleScene extends Phaser.Scene {
 
   private setupBattlefield(): void {
     if (this.isCampaignMode()) {
-      this.currentVariant = 'campaign_m1';
+      const mission = this.getCurrentCampaignMission();
+      this.currentVariant = mission.mapVariant;
+      this.nightMode = mission.isNight;
+      this.difficulty = mission.difficulty;
     }
     const built = this.terrain.build(this.roundSeed, this.currentVariant);
     this.w(built.tunnelBg);
@@ -2562,7 +2762,7 @@ export class BattleScene extends Phaser.Scene {
     // 1. Place central barrier pillar split into collapsible destructible levels (bottom-to-top)
     const bSpec = this.terrain.getBarrierSpec();
     const levels = bSpec.levels ?? 4;
-    const segMaxHp = this.isCampaignMode() ? CAMPAIGN_M1_BARRIER_SEG_HP : BARRIER_SEG_MAX_HP;
+    const segMaxHp = this.isCampaignMode() ? CAMPAIGN_M0_BARRIER_SEG_HP : BARRIER_SEG_MAX_HP;
     const totalBarrierH = Math.max(80, bSpec.baseY - bSpec.topY);
     const nominalSegH = Math.round(totalBarrierH / levels);
     for (let lvl = 0; lvl < levels; lvl++) {
@@ -3381,12 +3581,17 @@ export class BattleScene extends Phaser.Scene {
 
   public startGame(): void {
     if (this.screen === 'playing') return;
-    if (this.isCampaignMode() && this.currentVariant !== 'campaign_m1') {
-      this.currentVariant = 'campaign_m1';
-      this.clearDynamicObjects();
-      this.init();
-      this.gameMode = 'campaign';
-      this.setupBattlefield();
+    if (this.isCampaignMode()) {
+      const mission = this.getCurrentCampaignMission();
+      this.applyNightMode(mission.isNight, false);
+      this.applyDifficulty(mission.difficulty);
+      if (this.currentVariant !== mission.mapVariant) {
+        this.currentVariant = mission.mapVariant;
+        this.clearDynamicObjects();
+        this.init();
+        this.gameMode = 'campaign';
+        this.setupBattlefield();
+      }
     }
     this.audio.stopVictoryFanfare();
     this.audio.setBgmScreenMode('battle');
@@ -3428,9 +3633,15 @@ export class BattleScene extends Phaser.Scene {
       this.pendingSectorCallout = true;
       setTouchControls(false);
     } else if (this.isCampaignMode()) {
+      const mission = this.getCurrentCampaignMission();
       this.phase = 'player_aim';
       this.pendingSectorCallout = false;
-      this.spawnCallout(this.player.x + 185, this.player.y - 122, 'MISSION 1: BREACH THE PERIMETER', '#a9e667');
+      this.spawnCallout(
+        this.player.x + 185,
+        this.player.y - 122,
+        `MISSION ${mission.missionId}: ${mission.title}`,
+        '#a9e667',
+      );
       setTouchControls(true);
     } else {
       this.phase = 'player_aim';
@@ -3598,7 +3809,7 @@ export class BattleScene extends Phaser.Scene {
     this.time.removeAllEvents();
     this.roundSeed += 1 + Math.floor(Math.random() * 97);
     this.currentVariant = this.isCampaignMode()
-      ? 'campaign_m1'
+      ? this.getCurrentCampaignMission().mapVariant
       : (variantOverride ?? this.pickRandomVariant(this.currentVariant));
     this.audio.stopVictoryFanfare();
     this.audio.stopEngine();
@@ -3617,7 +3828,9 @@ export class BattleScene extends Phaser.Scene {
     this.tweens.killAll();
     this.time.removeAllEvents();
     this.roundSeed += 1 + Math.floor(Math.random() * 97);
-    this.currentVariant = this.isCampaignMode() ? 'campaign_m1' : this.pickRandomVariant(this.currentVariant);
+    this.currentVariant = this.isCampaignMode()
+      ? this.getCurrentCampaignMission().mapVariant
+      : this.pickRandomVariant(this.currentVariant);
     this.audio.stopVictoryFanfare();
     this.audio.setBgmScreenMode('menu');
     this.audio.stopEngine();
@@ -3666,7 +3879,7 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private isAcidRainAllowed(): boolean {
-    if (this.isCampaignMode()) return false;
+    if (this.isCampaignMode()) return !this.getCurrentCampaignMission().noAcidRain;
     return this.gameMode === '2p' || this.difficulty !== 'recruit';
   }
 
@@ -4589,7 +4802,7 @@ export class BattleScene extends Phaser.Scene {
       this.peekAutoTimer = Math.max(0, this.peekAutoTimer - dt);
     }
 
-    // Turn countdown timer (disabled in Campaign Mission 1)
+    // Turn countdown timer (disabled in Campaign Mission 0)
     if (!this.isTurnTimerDisabled()) {
       this.turnTimeLeft = Math.max(0, this.turnTimeLeft - dt);
       if (this.turnTimeLeft <= 0) {

@@ -6,7 +6,17 @@ export type AiDifficulty = 'recruit' | 'veteran' | 'ace';
 
 export type ShellType = 'he' | 'scatter' | 'ap' | 'acid' | 'flare';
 
-export type MapVariantId = 'scrap_canyon' | 'twin_gantries' | 'armored_citadel' | 'sunken_depot' | 'campaign_m1';
+export type MapVariantId = 'scrap_canyon' | 'twin_gantries' | 'armored_citadel' | 'sunken_depot' | 'campaign_m0';
+
+export interface CampaignMissionConfig {
+  missionId: number;
+  title: string;
+  mapVariant: MapVariantId;
+  isNight: boolean;
+  difficulty: AiDifficulty;
+  noTurnTimer: boolean;
+  noAcidRain: boolean;
+}
 
 export type TankModelId = 'vanguard' | 'ironclad' | 'bastion' | 'viper';
 
@@ -235,6 +245,13 @@ export interface AcidRainAudioState {
   lastSizzleKind: 'none' | 'metal' | 'tank' | 'damage';
 }
 
+export interface TutorialHintState {
+  id: string;
+  tag: string;
+  text: string;
+  accent: 'amber' | 'cyan' | 'acid' | 'alert';
+}
+
 export interface CampaignHudState {
   active: boolean;
   missionId: number;
@@ -246,6 +263,7 @@ export interface CampaignHudState {
   enemiesTotal: number;
   noTurnTimer: boolean;
   noAcidRain: boolean;
+  tutorialHint?: TutorialHintState | null;
 }
 
 export interface CampaignEnemyDebug {
@@ -261,6 +279,8 @@ export interface CampaignEnemyDebug {
 export interface CampaignDebugState {
   missionId: number;
   missionTitle: string;
+  isNight: boolean;
+  difficulty: AiDifficulty;
   worldWidth: number;
   territoryX: number;
   territoryEntered: boolean;
@@ -271,6 +291,7 @@ export interface CampaignDebugState {
   enemiesAlive: number;
   enemiesTotal: number;
   enemies: CampaignEnemyDebug[];
+  tutorialHint?: TutorialHintState | null;
 }
 
 export interface GameDebugState {
